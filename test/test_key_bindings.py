@@ -1,6 +1,7 @@
 """Drive the input layer with rebound keyboard keys and a virtual button device."""
 
 import ctypes as C
+import struct
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -77,6 +78,103 @@ class KeyBindingsTest(unittest.TestCase):
         stored = read_profile(self.path)
         self.assertEqual(stored["keys"], keys)
         self.assertEqual(stored["unrelated"], {"keep": True})
+
+    def test_high_buttons_and_hat_pulses_survive_between_frames(self):
+        attach = self.sdl.lib.SDL_JoystickAttachVirtual
+        attach.argtypes, attach.restype = [C.c_int] * 4, C.c_int
+        index = attach(2, 3, 128, 2)
+        self.assertGreaterEqual(index, 0)
+        self.devices.refresh()
+        wheel = self.devices.lookup(str(index))
+        update_profile(self.path, {"buttons": {"shift_up": [wheel.token, 117],
+                                              "apps": [wheel.token, "hat1.2"],
+                                              "help": [wheel.token, "hat1.3"],
+                                              "throttle": [wheel.token, 125],
+                                              "reset": [wheel.token, 127]}})
+        inputs = Inputs(self.devices, self.args)
+        inputs.max_forward_gears = 6
+        set_button = self.sdl.lib.SDL_JoystickSetVirtualButton
+        set_hat = self.sdl.lib.SDL_JoystickSetVirtualHat
+        set_button.argtypes = set_hat.argtypes = [C.c_void_p, C.c_int, C.c_uint8]
+
+        # Three complete encoder pulses, all released before the render/input loop runs.
+        for _ in range(3):
+            for value in (1, 0):
+                self.assertEqual(set_button(wheel.joystick, 117, value), 0)
+                self.sdl.JoystickUpdate()
+        for value in (2, 3, 0):
+            self.assertEqual(set_hat(wheel.joystick, 1, value), 0)
+            self.sdl.JoystickUpdate()
+        self.assertEqual(set_button(wheel.joystick, 125, 1), 0)
+        self.assertEqual(set_button(wheel.joystick, 127, 1), 0)
+        self.sdl.JoystickUpdate()
+
+        event = C.create_string_buffer(64)
+        presses = []
+        while self.sdl.PollEvent(event):
+            kind, = struct.unpack_from("=I", event.raw)
+            presses.extend(inputs.button_event(kind, event.raw))
+        self.assertEqual(presses.count("shift_up"), 3)
+        self.assertEqual([role for role in presses if role in ("apps", "help")], ["apps", "help"])
+        self.assertIn("throttle", presses)
+        self.assertIn("reset", presses)
+        self.assertFalse(inputs.poll_button_presses())  # the snapshot cannot repeat an edge
+        for role in presses:
+            if role == "shift_up":
+                inputs.action(role)
+        self.assertEqual(inputs.manual_gear, 3)
+        self.assertEqual(inputs.command([0]*512, .3, 180)["throttle"], 1.)
+        self.assertEqual(set_button(wheel.joystick, 125, 0), 0)
+        self.sdl.JoystickUpdate()
+        inputs.update_buttons()
+        self.assertEqual(inputs.command([0]*512, .3, 180)["throttle"], 0.)
+
+    def test_separate_button_box_reconnects_to_saved_token(self):
+        attach = self.sdl.lib.SDL_JoystickAttachVirtual
+        attach.argtypes, attach.restype = [C.c_int] * 4, C.c_int
+        detach = self.sdl.lib.SDL_JoystickDetachVirtual
+        detach.argtypes, detach.restype = [C.c_int], C.c_int
+        set_button = self.sdl.lib.SDL_JoystickSetVirtualButton
+        set_button.argtypes = [C.c_void_p, C.c_int, C.c_uint8]
+        wheel_index = attach(2, 3, 1, 0)
+        box_index = attach(0, 0, 32, 1)
+        self.assertGreaterEqual(min(wheel_index, box_index), 0)
+        self.devices.refresh()
+        box = self.devices.lookup(str(box_index))
+        token = box.token
+        update_profile(self.path, {"buttons": {"extra_c": [token, 31]}})
+        controls = Inputs(self.devices, self.args)
+
+        self.assertEqual(set_button(box.joystick, 31, 1), 0)
+        self.sdl.PumpEvents()
+        self.assertIn("extra_c", controls.update_buttons())
+        self.assertTrue(controls.extras["extra_c"])
+        self.assertEqual(detach(box_index), 0)
+        self.sdl.PumpEvents()
+        self.devices.refresh()
+        self.assertIsNone(self.devices.lookup(token))
+        self.assertFalse(controls.update_buttons())
+        self.assertEqual(detach(wheel_index), 0)
+        self.sdl.PumpEvents()
+        self.devices.refresh()
+        next_index = attach(0, 0, 32, 1)
+        self.assertGreaterEqual(next_index, 0)
+        self.devices.refresh()
+        box = self.devices.lookup(token)
+        self.assertIsNotNone(box)
+        self.assertEqual(set_button(box.joystick, 31, 1), 0)
+        self.sdl.PumpEvents()
+        self.assertIn("extra_c", controls.update_buttons())
+        self.assertFalse(controls.extras["extra_c"])
+
+    def test_button_profile_rejects_invalid_controls(self):
+        from driving_lab.inputs.native_controls import parse_button
+        for invalid in ("camera=abc:-1", "camera=abc:hat-1.1", "camera=abc:hat0.5",
+                        "camera=:3", "invalid=abc:0"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                parse_button(invalid)
+        self.assertEqual(parse_button("camera=wheel:hat2.8"), ("camera", ("wheel", "hat2.8")))
+        self.assertEqual(parse_button("extra_a=0:113"), ("extra_a", ("0", 113)))
 
     def test_virtual_wheel_button_toggles_extra_once_per_press(self):
         attach = self.sdl.lib.SDL_JoystickAttachVirtual

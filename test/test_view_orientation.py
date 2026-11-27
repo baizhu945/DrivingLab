@@ -13,7 +13,42 @@ import numpy as np
 
 from driving_lab.content.kn5 import SurfaceMaterial, cockpit_glazing, load_kn5, moving_part
 from driving_lab.graphics.scene_lighting import sunlight, shadow_projection
+from driving_lab.graphics.scene_target import SceneTarget
 from driving_lab.graphics.native_view import View, cockpit_pose, cockpit_fov, Geometry
+
+
+class SceneResolutionTests(unittest.TestCase):
+    def test_native_size_on_drivers_without_framebuffer_blit(self):
+        sdl = Mock()
+        sdl.GL_GetProcAddress.return_value = None
+        for scale in (75, 100):
+            target = SceneTarget(sdl, scale)
+            self.assertEqual(target.begin(2560, 1440), (2560, 1440))
+            gl = Mock()
+            target.present(gl, 2560, 1440)
+            gl.Viewport.assert_not_called()
+            target.close()
+
+    def test_scale_resize_and_restore_native_viewport_for_hud(self):
+        target = SceneTarget(None, 100)
+        target.scale = 75
+        target.fbo.value = 1
+        gl = Mock()
+        for name in ("BindFramebuffer", "BindRenderbuffer", "RenderbufferStorage",
+                     "FramebufferRenderbuffer", "CheckFramebufferStatus", "BlitFramebuffer"):
+            setattr(target, name, Mock())
+        target.CheckFramebufferStatus.return_value = 0x8CD5
+        self.assertEqual(target.begin(2560, 1440), (1920, 1080))
+        target.present(gl, 2560, 1440)
+        target.BlitFramebuffer.assert_called_once_with(0, 0, 1920, 1080, 0, 0, 2560, 1440, 0x4000, 0x2601)
+        gl.Viewport.assert_called_once_with(0, 0, 2560, 1440)
+        target.begin(2560, 1440)
+        self.assertEqual(target.RenderbufferStorage.call_count, 2)
+        target.CheckFramebufferStatus.return_value = 0
+        self.assertEqual(target.begin(1280, 720), (1280, 720))
+        target.BindFramebuffer.assert_called_with(0x8D40, 0)
+        target.present(gl, 1280, 720)
+        self.assertEqual(target.BlitFramebuffer.call_count, 1)
 
 
 class PartAnimationTests(unittest.TestCase):
@@ -85,6 +120,7 @@ class PartAnimationTests(unittest.TestCase):
 
         gl = Mock()
         model = Geometry.__new__(Geometry)
+        model.track_batches = None
         model.gl, model.ids = gl, (1, 2, 3, 4)
         model.groups = [(0, False, None, False, part, SurfaceMaterial(), True, 0, 3, offset * 12)
                         for offset, part in enumerate((None, wheel, upright, handwheel))]
@@ -228,6 +264,71 @@ class ViewOrientationTests(unittest.TestCase):
         origin = self.view.map_point(x, z)
         pixel = self.view.map_point(x+2, z+5)
         np.testing.assert_allclose(np.subtract(pixel, origin), [-6, -15])
+
+
+
+
+class RenderBatchTests(unittest.TestCase):
+    def test_multidraw_culls_per_range_and_keeps_eight_byte_element_offsets(self):
+        from driving_lab.graphics.native_view import TrackBatches
+        props = SurfaceMaterial()
+        # First range always visible, second behind camera, third forward.
+        groups = [(1, False, key, False, None, props, True, False, n, off)
+                  for key, n, off in ((None, 3, 0), ((0,-4), 6, 12), ((0,1), 9, 36))]
+        batches = TrackBatches(groups)
+        rendered = []
+        def submit(mode, counts, kind, offsets, entries):
+            lengths = ctypes.cast(counts, ctypes.POINTER(ctypes.c_int))[:entries]
+            positions = ctypes.cast(offsets, ctypes.POINTER(ctypes.c_size_t))[:entries]
+            rendered.append((lengths, positions))
+        geometry = Mock()
+        geometry.gl.MultiDrawElements.side_effect = submit
+        batches.draw(geometry, (0, 0, 0, 1, 1), None, None)
+        self.assertEqual(rendered, [([3, 9], [0, 36])])
+        geometry.set_material.assert_called_once_with(1, False, props, False, None)
+
+    def test_static_shadow_reused_but_dynamic_casters_draw_every_frame(self):
+        from driving_lab.graphics.scene_lighting import Daylight
+        daylight = Daylight.__new__(Daylight)
+        daylight.gl = Mock()
+        daylight.BindFramebuffer = Mock()
+        daylight.resolution = 1024
+        daylight.static_fbo, daylight.fbo, daylight.depth = map(ctypes.c_uint, [7, 8, 9])
+        daylight.shadow_center = None
+        track, car, driver = Mock(),Mock(),Mock()
+        state = SimpleNamespace(x=0.,z=0.)
+        sun = np.array((.1,.8,.5))
+        for x in (0., 4., 12.):
+            state.x = x
+            daylight.shadows(track, car, driver, state, np.eye(4), 0., sun)
+        self.assertEqual(track.draw.call_count, 2)
+        self.assertEqual(car.draw.call_count, 3)
+        self.assertEqual(driver.draw.call_count, 3)
+        self.assertEqual(daylight.gl.CopyTexSubImage2D.call_count, 3)
+
+
+class FrameStepTests(unittest.TestCase):
+    def test_healthy_fifty_ms_frame_consumes_six_fixed_ticks(self):
+        from unittest.mock import patch
+        from driving_lab.ui.native_ui import FrameSteps
+        scheduler = FrameSteps(1/120, 60)
+        with patch("driving_lab.ui.native_ui.time.monotonic", return_value=1.):
+            self.assertEqual(sum(1 for _ in scheduler.due(.05)), 6)
+            self.assertAlmostEqual(scheduler.pending, 0.)
+
+    def test_slow_ticks_return_to_events_and_cap_accumulated_wall_time(self):
+        from unittest.mock import patch
+        from driving_lab.ui.native_ui import FrameSteps
+        scheduler = FrameSteps(.01, 60)
+        clock = [1.]
+        with patch("driving_lab.ui.native_ui.time.monotonic", side_effect=lambda: clock[0]):
+            for _ in range(8):
+                ticks = 0
+                for _ in scheduler.due(.25):
+                    clock[0] += .04
+                    ticks += 1
+                self.assertEqual(ticks, 1)
+                self.assertAlmostEqual(scheduler.pending, .24)
 
 
 if __name__ == "__main__":

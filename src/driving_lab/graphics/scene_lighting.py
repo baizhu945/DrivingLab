@@ -121,7 +121,7 @@ def shadow_projection(center, sun, radius):
 class Daylight:
     """One shadow pass for nearby geometry and one forward colour pass."""
 
-    def __init__(self, sdl, gl):
+    def __init__(self, sdl, gl, shadows="high"):
         self.gl = gl
         i, u, f, p = C.c_int, C.c_uint, C.c_float, C.c_void_p
         specs = {
@@ -161,6 +161,10 @@ class Daylight:
         self.UseProgram(0)
         self.resolution = 0
         self.depth, self.fbo = u(), u()
+        self.static_depth, self.static_fbo = u(), u()
+        self.shadow_center = None
+        if shadows == "off":
+            return
         # Core OpenGL 3 or the EXT framebuffer extension on older compatibility drivers.
         for name, sig in {"GenFramebuffers": (None, i, p), "DeleteFramebuffers": (None, i, p),
                           "BindFramebuffer": (None, u, u), "CheckFramebufferStatus": (u, u),
@@ -171,18 +175,21 @@ class Daylight:
             setattr(self, name, C.CFUNCTYPE(*sig)(proc))
         size = C.c_int()
         gl.GetIntegerv(0x0D33, C.byref(size))
-        resolution = min(size.value, 2048)
-        gl.GenTextures(1, C.byref(self.depth))
-        gl.BindTexture(0x0DE1, self.depth.value)
-        gl.TexImage2D(0x0DE1, 0, 0x81A6, resolution, resolution, 0, 0x1902, 0x1405, None)
-        for pname, value in ((0x2801, 0x2600), (0x2800, 0x2600), (0x2802, 0x812F), (0x2803, 0x812F)):
-            gl.TexParameteri(0x0DE1, pname, value)
-        self.GenFramebuffers(1, C.byref(self.fbo))
-        self.BindFramebuffer(0x8D40, self.fbo.value)
-        self.FramebufferTexture2D(0x8D40, 0x8D00, 0x0DE1, self.depth.value, 0)
-        self.DrawBuffer(0)
-        self.ReadBuffer(0)
-        if self.CheckFramebufferStatus(0x8D40) == 0x8CD5:
+        resolution = min(size.value, 1024 if shadows == "low" else 2048)
+        for depth, fbo in ((self.depth, self.fbo), (self.static_depth, self.static_fbo)):
+            gl.GenTextures(1, C.byref(depth))
+            gl.BindTexture(0x0DE1, depth.value)
+            gl.TexImage2D(0x0DE1, 0, 0x81A6, resolution, resolution, 0, 0x1902, 0x1405, None)
+            for pname, value in ((0x2801, 0x2600), (0x2800, 0x2600), (0x2802, 0x812F), (0x2803, 0x812F)):
+                gl.TexParameteri(0x0DE1, pname, value)
+            self.GenFramebuffers(1, C.byref(fbo))
+            self.BindFramebuffer(0x8D40, fbo.value)
+            self.FramebufferTexture2D(0x8D40, 0x8D00, 0x0DE1, depth.value, 0)
+            self.DrawBuffer(0)
+            self.ReadBuffer(0)
+            if self.CheckFramebufferStatus(0x8D40) != 0x8CD5:
+                break
+        else:
             self.resolution = resolution
         self.BindFramebuffer(0x8D40, 0)
         gl.BindTexture(0x0DE1, 0)
@@ -201,19 +208,32 @@ class Daylight:
             return np.eye(4)
         radius = 82.
         center = np.array([state.x, ground, state.z])
-        light = shadow_projection(center, sun, radius)
-        # Snap the light's origin to texels to avoid crawling when the camera moves.
-        texels = self.resolution * .5
-        light[:2, 3] = np.round(light[:2, 3] * texels) / texels
+        # Track geometry is static for the session. Keep its shadow projection
+        # anchored while the car moves inside the central portion of the map.
+        refresh = (self.shadow_center is None or np.linalg.norm(center - self.shadow_center) > 8.
+                   or not np.array_equal(sun, self.shadow_sun))
+        if refresh:
+            self.shadow_center, self.shadow_sun = center, np.array(sun)
+            self.light = shadow_projection(center, sun, radius)
+            texels = self.resolution * .5
+            self.light[:2, 3] = np.round(self.light[:2, 3] * texels) / texels
+        light = self.light
         g = self.gl
-        self.BindFramebuffer(0x8D40, self.fbo.value)
+        self.BindFramebuffer(0x8D40, self.static_fbo.value)
         g.Viewport(0, 0, self.resolution, self.resolution)
-        g.Clear(0x0100)
         g.MatrixMode(0x1701)
         g.LoadMatrixf(np.ascontiguousarray(light.T, dtype=np.float32).ctypes.data)
         g.MatrixMode(0x1700)
         g.LoadIdentity()
-        track.draw(shadow_center=center)
+        if refresh:
+            g.Clear(0x0100)
+            track.draw(shadow_center=center)
+        # Seed the dynamic map with the static depths, then draw moving casters
+        # into it at their current pose. All transfers remain on the GPU.
+        g.BindTexture(0x0DE1, self.depth.value)
+        g.CopyTexSubImage2D(0x0DE1, 0, 0, 0, 0, 0, self.resolution, self.resolution)
+        g.BindTexture(0x0DE1, 0)
+        self.BindFramebuffer(0x8D40, self.fbo.value)
         g.PushMatrix()
         g.MultMatrixf(np.ascontiguousarray(body.T, dtype=np.float32).ctypes.data)
         car.draw(state=state, shadow_center=center)
@@ -264,8 +284,10 @@ class Daylight:
         self.ActiveTexture(0x84C0)
 
     def close(self):
-        if self.fbo.value:
-            self.DeleteFramebuffers(1, C.byref(self.fbo))
-        if self.depth.value:
-            self.gl.DeleteTextures(1, C.byref(self.depth))
+        for fbo in (self.fbo, self.static_fbo):
+            if fbo.value:
+                self.DeleteFramebuffers(1, C.byref(fbo))
+        for depth in (self.depth, self.static_depth):
+            if depth.value:
+                self.gl.DeleteTextures(1, C.byref(depth))
         self.DeleteProgram(self.program)

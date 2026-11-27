@@ -1,11 +1,14 @@
 """Edit the controls profile shared by the launcher and SDL driving session."""
 
+import ctypes as C
+import struct
 from dataclasses import asdict
+import math
 from pathlib import Path
 from types import SimpleNamespace
 import tkinter as tk
 from tkinter import ttk
-from driving_lab.inputs.native_controls import canonical_key_name
+from driving_lab.inputs.native_controls import (button_bindings, canonical_key_name, control_label, hat_control, HAT_NAMES)
 
 from driving_lab.inputs.native_controls import (Calibration, DEFAULT_KEYS, DEVICE_ACTIONS,
                              Devices, RESERVED_KEYS, SDL, keyboard_bindings, read_profile,
@@ -66,6 +69,182 @@ def bind_key(keys, role, name):
     keys[role] = [name]
 
 
+def axis_calibration(dialog, body, message, devices, axes, changed):
+    """Capture raw points with either known physical degrees or gamepad travel."""
+    options = ttk.Frame(body)
+    options.pack(anchor="w", fill="x", pady=(0, 10))
+    methods = ("实测左右转角", "输入驱动总行程", "手柄摇杆")
+    method = ttk.Combobox(options, values=methods, state="readonly", width=18)
+    method.grid(row=0, column=1, sticky="w")
+    method.current(0)
+    ttk.Label(options, text="校准方式").grid(row=0, column=0, sticky="w", padx=(0, 8))
+    angle_label = ttk.Label(options)
+    angle_label.grid(row=1, column=0, sticky="w", padx=(0, 8))
+    degrees = tk.StringVar(master=options)
+    entry = ttk.Entry(options, textvariable=degrees, width=12)
+    entry.grid(row=1, column=1, sticky="w")
+    pedals = tk.BooleanVar(master=options, value=not all(k in axes for k in ("throttle", "brake")))
+    pedal_option = ttk.Checkbutton(options, text="同时校准油门和制动", variable=pedals)
+    pedal_option.grid(row=2, column=0, columnspan=2, sticky="w")
+    instructions = (
+        "选择一个能准确转到的单侧角度，例如四分之一圈为 90°。",
+        "填写基座驱动当前启用的左右总行程（度）。例如左右各 450°，填写 900。",
+        "摇杆打满时，车辆转向达到该车的单侧限位。",
+    )
+    def choose_method(event=None):
+        index = method.current()
+        angle_label.configure(text=("单侧参考角（度）", "基座总行程（度）", "")[index])
+        degrees.set(("90", "", "")[index])
+        entry.configure(state="disabled" if index == 2 else "normal")
+        message.set(instructions[index] + "\n先将方向盘或摇杆回正，松开踏板。")
+    method.bind("<<ComboboxSelected>>", choose_method)
+    choose_method()
+
+    draft = SimpleNamespace(devices=devices, bindings={}, save=lambda: None)
+    wizard = None
+    prompts = ()
+    def sample():
+        nonlocal wizard, prompts
+        if wizard is None or wizard.stage == 0:
+            index = method.current()
+            try:
+                reference = None
+                if index != 2:
+                    reference = float(degrees.get()) / (2 if index == 1 else 1)
+                    if not math.isfinite(reference) or reference <= 0:
+                        raise ValueError
+            except ValueError:
+                message.set("请输入大于零的有效角度。")
+                return
+            wizard = Calibration(draft, reference, full_travel=index != 0, include_pedals=pedals.get())
+            turn = "打满" if index != 0 else f"转 {reference:g}°"
+            prompts = ("回正并松开踏板。", f"从正中向右{turn}并保持。", f"从正中向左{turn}并保持。",
+                       "踩满油门，保持制动松开。", "松开油门，踩满制动。")
+        devices.sdl.PumpEvents()
+        devices.refresh()
+        if wizard.capture():
+            axes.update({key: asdict(value) for key, value in draft.bindings.items()})
+            changed("axes")
+            dialog.destroy()
+        else:
+            if wizard.stage:
+                options.pack_forget()
+            message.set(f"{wizard.stage + 1} / {len(wizard.prompts)}   {prompts[wizard.stage]}\n{wizard.error}")
+    ttk.Button(body, text="采集当前位置", command=sample).pack(side="left")
+
+
+def capture_button(dialog, body, message, devices, role, buttons, pad_map, on_bind):
+    """Learn raw edges from every wheel and switch panel; allow direct selection by number."""
+    sdl = devices.sdl
+    form = ttk.Frame(body)
+    form.pack(fill="x", pady=(0, 8))
+    ttk.Label(form, text="输入设备").grid(row=0, column=0, sticky="w")
+    devices_box = ttk.Combobox(form, state="readonly", width=42)
+    devices_box.grid(row=0, column=1, padx=(6, 0), pady=2)
+    ttk.Label(form, text="手动选择").grid(row=1, column=0, sticky="w")
+    controls_box = ttk.Combobox(form, state="readonly", width=42)
+    controls_box.grid(row=1, column=1, padx=(6, 0), pady=2)
+    tokens, controls = [], []
+    pending = None
+
+    def accept(token, control, move=False):
+        nonlocal pending
+        device = devices.lookup(token)
+        if device is None:
+            message.set("设备已断开，请重新连接。")
+            return
+        conflicts = []
+        for other in DEVICE_ACTIONS:
+            binding = buttons[other] if other in buttons else devices.default_pad_button(other, pad_map)
+            if (other != role and binding and binding[1] == control
+                    and devices.lookup(binding[0]) is device):
+                conflicts.append(other)
+        if conflicts and not move:
+            pending = (token, control)
+            names = "、".join(LABELS[k] for k in conflicts)
+            message.set(f"{device.name} 的{control_label(control)}已用于「{names}」。")
+            replace_button.grid()
+            return
+        for other in conflicts:
+            buttons[other] = None
+        buttons[role] = [device.token, control]
+        on_bind(device.name, control)
+        dialog.destroy()
+
+    def choose_device(event=None):
+        controls.clear()
+        selector = devices_box.current()
+        device = devices.lookup(tokens[selector]) if selector >= 0 else None
+        if device:
+            controls.extend(range(device.buttons))
+            controls.extend(hat_control(h, direction) for h in range(len(device.hats)) for direction in HAT_NAMES)
+        controls_box.configure(values=tuple(map(control_label, controls)))
+        controls_box.set("")
+        if controls:
+            controls_box.current(0)
+
+    def choose_button():
+        index, number = devices_box.current(), controls_box.current()
+        if index >= 0 and number >= 0:
+            accept(tokens[index], controls[number])
+
+    def refresh_devices():
+        catalog = list(devices.items.values())
+        selected_token = tokens[devices_box.current()] if devices_box.current() >= 0 else None
+        tokens[:] = [d.token for d in catalog]
+        devices_box.configure(values=[f"{d.index}: {d.name}  ·  {d.buttons} 键 / {len(d.hats)} 方向帽"
+                                      for d in catalog])
+        devices_box.set("")
+        if tokens:
+            devices_box.current(tokens.index(selected_token) if selected_token in tokens else 0)
+        choose_device()
+        if not catalog:
+            message.set("等待连接输入设备…")
+        elif not any(d.buttons or d.hats for d in catalog):
+            message.set("所连接的设备仅报告轴。若基座发出键盘快捷键，请使用「绑定键盘」。")
+        else:
+            message.set("按下基座或手柄按钮、转动编码器或拨动方向帽，也可在下方手动选择。")
+
+    devices_box.bind("<<ComboboxSelected>>", choose_device)
+    ttk.Button(form, text="使用所选输入", command=choose_button).grid(row=2, column=1, sticky="w")
+    replace_button = ttk.Button(form, text="改绑到此操作", command=lambda: accept(*pending, move=True))
+    replace_button.grid(row=3, column=1, sticky="w")
+    replace_button.grid_remove()
+    event = C.create_string_buffer(64)
+    # Ignore already held switches and stale events from opening the device.
+    while sdl.PollEvent(event):
+        kind, = struct.unpack_from("=I", event.raw)
+        devices.button_edges(kind, event.raw)
+    devices.refresh()
+    refresh_devices()
+    previous = devices.held_buttons()
+
+    def poll():
+        nonlocal previous
+        candidates = []
+        while sdl.PollEvent(event):
+            kind, = struct.unpack_from("=I", event.raw)
+            if kind in (0x605, 0x606):  # SDL_JOYDEVICEADDED / REMOVED
+                devices.refresh()
+                refresh_devices()
+            for device, control, down in devices.button_edges(kind, event.raw):
+                source = (device.token, control)
+                if down:
+                    if source not in previous:
+                        candidates.append(source)
+                    previous.add(source)
+                else:
+                    previous.discard(source)
+        now = devices.held_buttons()
+        candidates.extend(now - previous)
+        previous = now
+        if candidates:
+            accept(*candidates[0])
+        if dialog.winfo_exists():
+            dialog.after(20, poll)
+    dialog.after(20, poll)
+
+
 def build_bindings_page(parent, controls_path):
     page = ttk.Frame(parent, padding=12)
     page.pack(fill="both", expand=True)
@@ -76,7 +255,7 @@ def build_bindings_page(parent, controls_path):
         source = linked_defaults(path)
         keys = keyboard_bindings(profile, source)
         pad_map = pad_bindings(source)
-        buttons = dict(profile.get("buttons", {}))
+        buttons = button_bindings(profile)
         axes = dict(profile.get("axes", {}))
     except (ValueError, OSError, TypeError) as error:
         ttk.Label(page, text=f"控制配置读取失败：{error}", wraplength=540).pack(anchor="w")
@@ -108,22 +287,30 @@ def build_bindings_page(parent, controls_path):
     def redraw():
         for role in DEFAULT_KEYS:
             device = "—"
-            if role in DEVICE_ACTIONS:
-                binding = buttons.get(role)
-                if binding:
-                    device = f"按钮 {binding[1]} · {binding[0][-6:]}"
-                elif role not in buttons and role in pad_map:
-                    device = f"标准手柄 {PAD_NAMES[pad_map[role]]}"
-                else:
-                    device = "未绑定"
-            elif role in ("left", "right", "throttle", "brake") and not axes:
-                device = {"left": "左摇杆", "right": "左摇杆", "throttle": "RT / R2", "brake": "LT / L2"}[role]
+            binding = buttons.get(role)
+            if binding:
+                device = f"{control_label(binding[1])} · {binding[0][-6:]}"
+            elif role not in buttons and role in pad_map:
+                device = f"标准手柄 {PAD_NAMES[pad_map[role]]}"
+            elif role in ("left", "right", "throttle", "brake"):
+                axis_role = "steer" if role in ("left", "right") else role
+                device = ("已校准轴" if axis_role in axes else
+                          {"left": "左摇杆", "right": "左摇杆", "throttle": "RT / R2", "brake": "LT / L2"}[role])
+            else:
+                device = "未绑定"
             values = (" / ".join(keys[role]) or "未绑定", device)
             if table.exists(role):
                 table.item(role, values=values)
             else:
                 table.insert("", "end", iid=role, text=LABELS[role], values=values)
-        axis_info.set("方向盘与踏板  ·  " + ("已校准 " + str(len(axes)) + " 轴" if axes else "标准手柄映射"))
+        steer = axes.get("steer")
+        if not steer:
+            summary = "标准手柄映射"
+        elif steer.get("reference_degrees") is not None:
+            summary = f"方向盘按实际角度 · 单侧采样 {steer['reference_degrees']:g}°"
+        else:
+            summary = "方向按车辆量程缩放 · 基座可重新校准为实际角度"
+        axis_info.set(summary)
 
     def selected():
         selection = table.selection()
@@ -143,11 +330,13 @@ def build_bindings_page(parent, controls_path):
         body.pack(fill="both", expand=True)
         message = tk.StringVar(master=body)
         ttk.Label(body, textvariable=message, wraplength=420).pack(anchor="w", pady=(0, 10))
+        content = ttk.Frame(body)
+        content.pack(fill="x")
         ttk.Button(body, text="取消", command=dialog.destroy).pack(side="right")
         dialog.bind("<Escape>", lambda event: dialog.destroy())
         dialog.grab_set()
         dialog.focus_set()
-        return dialog, body, message
+        return dialog, content, message
 
     def capture_key(event=None):
         role = selected()
@@ -193,7 +382,7 @@ def build_bindings_page(parent, controls_path):
     def hardware_dialog(calibrate):
         role = selected()
         if not calibrate and role not in DEVICE_ACTIONS:
-            status.set("此操作支持键盘绑定。")
+            status.set("请选择要绑定的驾驶操作。")
             return
         try:
             sdl = SDL(False, background_input=True)
@@ -208,56 +397,13 @@ def build_bindings_page(parent, controls_path):
                 sdl.Quit()
         dialog.bind("<Destroy>", close_devices)
         if calibrate:
-            draft = SimpleNamespace(devices=devices, bindings={}, save=lambda: None)
-            wizard = Calibration(draft)
-            prompts = ("方向盘回正并松开踏板。", "将方向盘向右打满并保持。",
-                       "将方向盘向左打满并保持。", "踩满油门，保持制动松开。",
-                       "松开油门，踩满制动。")
-            message.set("1 / 5   " + prompts[0])
-            def sample():
-                sdl.PumpEvents()
-                devices.refresh()
-                if wizard.capture():
-                    axes.update({key: asdict(value) for key, value in draft.bindings.items()})
-                    changed("axes")
-                    dialog.destroy()
-                else:
-                    message.set(f"{wizard.stage + 1} / 5   {prompts[wizard.stage]}\n{wizard.error}")
-            ttk.Button(body, text="采集当前位置", command=sample).pack(side="left")
+            axis_calibration(dialog, body, message, devices, axes, changed)
             return
 
-        message.set("请按下方向盘或手柄上的一个按钮。")
-        def snapshot():
-            sdl.PumpEvents()
-            devices.refresh()
-            sdl.JoystickUpdate()
-            return {(dev.token, i) for dev in devices.items.values() for i in range(dev.buttons)
-                    if sdl.JoystickGetButton(dev.joystick, i)}
-        previous = snapshot()
-
-        def poll():
-            nonlocal previous
-            now = snapshot()
-            new = sorted(now - previous)
-            previous = now
-            if len(new) == 1:
-                token, button = new[0]
-                duplicate = None
-                for other in DEVICE_ACTIONS:
-                    binding = (buttons[other] if other in buttons
-                               else devices.default_pad_button(other, pad_map))
-                    if other != role and binding and tuple(binding) == new[0]:
-                        duplicate = other
-                        break
-                if duplicate:
-                    message.set(f"该按钮已用于「{LABELS[duplicate]}」，请换一个，或先清除原绑定。")
-                else:
-                    buttons[role] = [token, button]
-                    changed("buttons")
-                    dialog.destroy()
-                    return
-            dialog.after(45, poll)
-        dialog.after(45, poll)
+        def bound(device_name, control):
+            changed("buttons")
+            status.set(f"「{LABELS[role]}」已绑定 {device_name} · {control_label(control)}，请保存。")
+        capture_button(dialog, body, message, devices, role, buttons, pad_map, bound)
 
     def clear(section):
         role = selected()

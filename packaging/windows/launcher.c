@@ -5,6 +5,10 @@
 #include <stdlib.h>
 #include <wchar.h>
 
+/* Hybrid graphics drivers inspect the executable's exports at process startup. */
+__declspec(dllexport) DWORD NvOptimusEnablement = 1;
+__declspec(dllexport) DWORD AmdPowerXpressRequestHighPerformance = 1;
+
 /* Embed the bundled Python using its Py_Main entry point. This keeps the icon, window
    identity and lifetime of the native application on the same executable. */
 typedef int (__cdecl *python_main)(int, wchar_t **);

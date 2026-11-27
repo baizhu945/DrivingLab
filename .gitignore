@@ -37,6 +37,7 @@
 !/src/driving_lab/graphics/instrument_panel.py
 !/src/driving_lab/graphics/native_view.py
 !/src/driving_lab/graphics/scene_lighting.py
+!/src/driving_lab/graphics/scene_target.py
 !/src/driving_lab/inputs/__init__.py
 !/src/driving_lab/inputs/ac_bindings.py
 !/src/driving_lab/inputs/controls.py

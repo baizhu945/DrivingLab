@@ -277,8 +277,10 @@ def start_simulation(args):
         return Simulation(options)
 
     preferred = {"spawn": args.spawn} if args.spawn in ("grid", "pits", "hotlap") else {}
-    if args.volume is not None:
-        preferred["volume"] = args.volume
+    for key in ("volume", "shadows", "render_scale"):
+        value = getattr(args, key, None)
+        if value is not None:
+            preferred[key] = value
     return choose_content(ContentLibrary(), start, preferred, session_start=start, controls_path=args.controls)
 
 

@@ -8,7 +8,7 @@ import time
 
 from driving_lab.platform_paths import library_root
 from driving_lab import APP_ICON
-from driving_lab.inputs.native_controls import SDL, Calibration, Devices, Inputs, DEVICE_ACTIONS, list_devices
+from driving_lab.inputs.native_controls import SDL, Calibration, Devices, Inputs, BUTTON_EVENTS, DRIVE_ACTIONS, list_devices
 
 __all__ = ["add_ui_args", "list_devices", "run_ui"]
 
@@ -23,6 +23,8 @@ def add_ui_args(parser):
     ui.add_argument("--windowed", action="store_true", help="drive in a resizable window instead of fullscreen")
     ui.add_argument("--size", metavar="WIDTHxHEIGHT", help="set windowed driving dimensions (default 1100x720)")
     ui.add_argument("--camera", choices=CAMERAS, help="initial view (defaults to linked AC camera or chase)")
+    ui.add_argument("--render-scale", type=int, choices=(100, 75, 50), help="3D resolution in percent per axis")
+    ui.add_argument("--shadows", choices=("high", "low", "off"), help="dynamic shadow quality")
     ui.add_argument("--fps", default=60, type=int, help="render frame rate cap")
     ui.add_argument("--volume", type=int, choices=range(101), metavar="0..100",
                     help="car audio volume in percent (0 mutes)")
@@ -35,15 +37,15 @@ def add_ui_args(parser):
         "--axis",
         action="append",
         default=[],
-        metavar="ROLE=DEVICE:AXIS:LOW:HIGH[:DEADZONE[:CENTER]]",
-        help="raw steering endpoints are full right/left; pedal endpoints released/pressed",
+        metavar="ROLE=DEVICE:AXIS:LOW:HIGH[:DEADZONE[:CENTER[:REFERENCE_DEG]]]",
+        help="steering samples are right/left at REFERENCE_DEG from center, or full travel if omitted; pedals are released/pressed",
     )
     ui.add_argument(
         "--button",
         action="append",
         default=[],
         metavar="ROLE=DEVICE:BUTTON",
-        help="assign a device button to a drive action or camera",
+        help="bind a physical control, e.g. shift_up=0:5 or camera=0:hat0.1 (SDL hat mask)",
     )
     ui.add_argument(
         "--ui-frames", type=int, help="exit after rendering this many frames"
@@ -68,10 +70,29 @@ def set_window_icon(sdl, window):
             sdl.FreeSurface(surface)
 
 
+class FrameSteps:
+    """Schedule fixed simulation ticks without letting catch-up starve SDL events."""
+
+    def __init__(self, dt, fps):
+        self.dt = dt
+        self.frame_period = 1 / fps
+        self.pending = 0.
+
+    def due(self, elapsed):
+        self.pending = min(.25, self.pending + elapsed)
+        budget = min(1/30, max(self.frame_period, .5*elapsed))
+        deadline = time.monotonic() + budget
+        while self.pending >= self.dt:
+            self.pending -= self.dt
+            yield
+            if time.monotonic() >= deadline:
+                break
+
+
 def run_ui(sim, args):
     from driving_lab.graphics.native_view import View
     from driving_lab.audio.driving_audio import DrivingAudio
-    from driving_lab.ui.launcher import read_selection, selection_volume
+    from driving_lab.ui.launcher import read_selection, selection_volume, selection_graphics
     from driving_lab.session_conditions import saved_camera
 
     initial_camera = args.camera or saved_camera(sim.root)
@@ -112,20 +133,44 @@ def run_ui(sim, args):
         inputs = Inputs(devices, args)
         if sim.driveline:
             inputs.max_forward_gears = len(sim.driveline.ratios)
+        saved = read_selection(sim.root / "selection.json")
+        saved_shadows, saved_scale = selection_graphics(saved)
+        sim.args.shadows = getattr(args, "shadows", None) or saved_shadows
+        sim.args.render_scale = getattr(args, "render_scale", None) or saved_scale
         view = View(s, window, sim)
-        volume = args.volume if args.volume is not None else selection_volume(read_selection(sim.root / "selection.json"))
+        volume = args.volume if args.volume is not None else selection_volume(saved)
         audio = DrivingAudio(sim, s, volume, initial_camera)
         view.ac_pause_menu = bool(inputs.defaults)
         view.key_labels = {role: " / ".join(keys) or "—" for role, keys in inputs.key_names.items()}
         event = C.create_string_buffer(64)
         frames = 0
-        accumulator = 0.0
+        steps = FrameSteps(sim.dt, args.fps)
         previous = time.monotonic()
         paused = show_help = quit_request = False
         calibration = None
         camera_index = CAMERAS.index(initial_camera)
         cmd = {}
         editing = False
+        def activate(action):
+            nonlocal camera_index, paused, show_help
+            if calibration or editing:
+                return
+            if action == "apps":
+                view.apps_panel.toggle()
+            elif action == "camera":
+                camera_index += 1
+            elif action == "help":
+                show_help = not show_help
+            elif action == "pause":
+                paused = not paused
+            elif action == "reset":
+                sim.reset()
+                audio.reset(sim, CAMERAS[camera_index % len(CAMERAS)])
+                inputs.reset()
+                steps.pending = 0.
+            elif action in DRIVE_ACTIONS and not sim.use_scripted_input and not paused:
+                inputs.action(action)
+
         while True:
             start = time.monotonic()
             elapsed = min(0.25, start - previous)
@@ -166,35 +211,21 @@ def run_ui(sim, args):
                     elif calibration:
                         if key in (40, 88) and calibration.capture():
                             calibration = None
-                    elif action == "apps":
-                        view.apps_panel.toggle()
-                    elif action == "camera":
-                        camera_index += 1
-                    elif action == "help":
-                        show_help = not show_help
-                    elif action == "pause":
-                        paused = not paused
-                    elif action == "reset":
-                        sim.reset()
-                        audio.reset(sim, CAMERAS[camera_index % len(CAMERAS)])
-                        inputs.reset()
-                        accumulator = 0
-                    elif action in DEVICE_ACTIONS and not sim.use_scripted_input:
-                        inputs.action(action)
+                    else:
+                        activate(action)
+                elif kind in BUTTON_EVENTS:
+                    for action in inputs.button_event(kind, event.raw):
+                        activate(action)
             s.JoystickUpdate()
-            pressed = inputs.update_buttons(
-                suppress=calibration or sim.use_scripted_input or paused or editing
-            )
-            if not calibration and "camera" in pressed:
-                camera_index += 1
-            if not calibration and not editing and "pause" in pressed:
-                paused = not paused
+            for action in inputs.poll_button_presses():
+                activate(action)
             camera = CAMERAS[camera_index % len(CAMERAS)]
             audio.presentation(camera, bool(paused or calibration or editing or quit_request))
             keys = C.cast(s.GetKeyboardState(None), C.POINTER(C.c_uint8))
             if not (paused or calibration or quit_request or editing):
-                accumulator += elapsed
-                while accumulator >= sim.dt and not sim.finished:
+                for _ in steps.due(elapsed):
+                    if sim.finished:
+                        break
                     cmd = (
                         sim.control_at_time()
                         if sim.use_scripted_input
@@ -202,9 +233,8 @@ def run_ui(sim, args):
                     )
                     sim.step(cmd)
                     audio.tick(sim, cmd, camera)
-                    accumulator -= sim.dt
             else:
-                accumulator = 0.0
+                steps.pending = 0.
             view.audio_notice = audio.notice
             view.render(camera, cmd, paused, calibration, show_help, elapsed)
             frames += 1

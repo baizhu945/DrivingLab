@@ -24,6 +24,17 @@ SPAWN_NAMES = {"grid": "发车线  ·  Starting line", "pits": "维修区  ·  P
                "hotlap": "飞驰圈起点  ·  Hotlap start"}
 
 
+SHADOW_LABELS = {"high": "高", "low": "低", "off": "关闭"}
+RENDER_SCALES = (100, 75, 50)
+
+
+def selection_graphics(settings):
+    shadows = settings.get("shadows")
+    scale = settings.get("render_scale")
+    return (shadows if shadows in tuple(SHADOW_LABELS) else "high",
+            scale if scale in RENDER_SCALES else 100)
+
+
 def read_selection(path):
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -231,6 +242,7 @@ def choose_content(library, start, preferred=None, *, session_start=None, contro
         initial.update(preferred)
     saved_volume = selection_volume(initial)
     volume = tk.DoubleVar(value=saved_volume)
+    saved_shadows, saved_scale = selection_graphics(initial)
     last_spawn = initial.get("spawn", "grid")
     result = None
 
@@ -272,8 +284,18 @@ def choose_content(library, start, preferred=None, *, session_start=None, contro
     ttk.Scale(options, from_=0, to=100, length=108, variable=volume,
               command=lambda v: volume_label.configure(text=f"{round(float(v))}%")).pack(side="left")
     volume_label.pack(side="left", padx=(4, 0))
+    graphics = ttk.Frame(session)
+    graphics.grid(row=2, column=0, columnspan=2, sticky="w")
+    ttk.Label(graphics, text="3D 渲染比例").pack(side="left", padx=(0, 8))
+    scale_box = ttk.Combobox(graphics, state="readonly", width=7, values=[f"{n}%" for n in RENDER_SCALES])
+    scale_box.current(RENDER_SCALES.index(saved_scale))
+    scale_box.pack(side="left")
+    ttk.Label(graphics, text="动态阴影").pack(side="left", padx=(18, 8))
+    shadow_box = ttk.Combobox(graphics, state="readonly", width=7, values=list(SHADOW_LABELS.values()))
+    shadow_box.current(tuple(SHADOW_LABELS).index(saved_shadows))
+    shadow_box.pack(side="left")
     ttk.Label(session, textvariable=driving_hint, justify="left", wraplength=680).grid(
-        row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
     available_spawns = []
 
     def changed_spawn(event):
@@ -402,10 +424,14 @@ def choose_content(library, start, preferred=None, *, session_start=None, contro
             return
         finally:
             window.configure(cursor="")
+        shadows = tuple(SHADOW_LABELS)[shadow_box.current()]
+        scale = RENDER_SCALES[scale_box.current()]
         level = round(volume.get())
         if hasattr(result, "args"):
             result.args.volume = level
-        write_selection(prefs_path, dict(current_keys(), spawn=where, volume=level))
+            result.args.shadows = shadows
+            result.args.render_scale = scale
+        write_selection(prefs_path, dict(current_keys(), spawn=where, volume=level, shadows=shadows, render_scale=scale))
         window.destroy()
 
     def refresh_current(event=None):

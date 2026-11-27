@@ -20,6 +20,7 @@ from driving_lab.content.kn5 import SurfaceMaterial
 from driving_lab.graphics.driver_rig import DriverRig
 from driving_lab.graphics.instrument_panel import Instruments
 from driving_lab.graphics.scene_lighting import Daylight, sunlight
+from driving_lab.graphics.scene_target import SceneTarget
 from driving_lab.session_conditions import ac_config_file
 
 
@@ -68,6 +69,7 @@ class GL:
             "AlphaFunc": (u, f),
             "GetIntegerv": (u, p),
             "DrawElements": (u, i, u, p),
+            "MultiDrawElements": (u, p, u, p, i),
             "Begin": (u,),
             "End": (),
             "Color4ub": (b, b, b, b),
@@ -78,6 +80,8 @@ class GL:
             "DeleteTextures": (i, p),
             "BindTexture": (u, u),
             "TexParameteri": (u, u, i),
+            "CopyTexSubImage2D": (u, i, i, i, i, i, i, i),
+            "TexSubImage2D": (u, i, i, i, i, i, u, u, p),
             "TexImage2D": (u, i, i, i, i, i, u, u, p),
             "BlendFunc": (u, u),
             "PixelStorei": (u, i),
@@ -140,9 +144,58 @@ class Textures:
             self.cache.clear()
 
 
+class TrackBatches:
+    """Cull the static index ranges together and submit each material in one GL call."""
+
+    def __init__(self, groups):
+        cells = [group[2] for group in groups]
+        self.global_range = np.fromiter((cell is None for cell in cells), bool)
+        centers = np.array([(0., 0.) if cell is None else
+                            (35 * (cell[0] + .5), 35 * (cell[1] + .5)) for cell in cells])
+        self.x, self.z = centers.T
+        self.casters = np.array([group[6] and not group[7] for group in groups])
+        self.counts = np.array([group[-2] for group in groups], dtype=np.int32)
+        self.offsets = np.array([group[-1] for group in groups], dtype=np.uintp)
+        self.materials = []
+        ids = []
+        for texture, alpha, _, _, _, props, _, blend, _, _ in groups:
+            material = (texture, alpha, props, blend)
+            if not self.materials or material != self.materials[-1]:
+                self.materials.append(material)
+            ids.append(len(self.materials) - 1)
+        self.ids = np.array(ids, dtype=np.int32)
+
+    def visible(self, camera, shadow_center):
+        if shadow_center is not None:
+            near = ((np.abs(self.x-shadow_center[0]) <= 250)
+                    & (np.abs(self.z-shadow_center[2]) <= 250))
+            return self.casters & (self.global_range | near)
+        if camera is None:
+            return slice(None)
+        x, z, sn, cs, aspect = camera
+        dx, dz = self.x - x, self.z - z
+        depth = dx * sn + dz * cs
+        return self.global_range | ((depth >= -58) & (depth <= 300)
+                                    & (np.abs(dx*cs - dz*sn) <= np.maximum(0, depth)*aspect + 65))
+
+    def draw(self, geometry, camera, lighting, shadow_center):
+        visible = self.visible(camera, shadow_center)
+        ids, counts, offsets = self.ids[visible], self.counts[visible], self.offsets[visible]
+        if not len(ids):
+            return
+        boundaries = np.r_[0, np.flatnonzero(np.diff(ids)) + 1, len(ids)]
+        counts_ptr, offsets_ptr = counts.ctypes.data, offsets.ctypes.data
+        for first, end in zip(boundaries[:-1], boundaries[1:]):
+            start = int(first)
+            geometry.set_material(*self.materials[ids[start]], lighting)
+            geometry.gl.MultiDrawElements(4, counts_ptr + start*counts.itemsize, 0x1405,
+                                          offsets_ptr + start*offsets.itemsize, int(end) - start)
+
+
 class Geometry:
     def __init__(self, gl, meshes, textures, spatial=False):
         self.gl, self.groups = gl, []
+        self.track_batches = None
         vertices, colors, normal_arrays, uv_arrays, blocks = [], [], [], [], {}
         total = 0
         self.min_y = math.inf
@@ -223,6 +276,8 @@ class Geometry:
             self.groups.append((*entry, length, offset * 4))
             all_faces.extend(chunks)
             offset += length
+        if spatial:
+            self.track_batches = TrackBatches(self.groups)
         for target, id_, data in (
             (0x8892, self.ids[0], np.concatenate(vertices)),
             (0x8892, self.ids[1], np.concatenate(colors)),
@@ -251,54 +306,10 @@ class Geometry:
             gl.EnableClientState(0x8075)
             gl.BindBuffer(0x8892, self.ids[4])
             gl.NormalPointer(0x1406, 0, None)
-        material = None
-        for texture, alpha_test, key, cockpit_glass, part, props, caster, blend, count, offset in self.groups:
-            if shadow_center is not None:
-                if not caster or blend:
-                    continue
-                if key is not None and (abs(35 * (key[0] + .5) - shadow_center[0]) > 250
-                                        or abs(35 * (key[1] + .5) - shadow_center[2]) > 250):
-                    continue
-            if cockpit and cockpit_glass:
-                continue
-            if camera is not None and key is not None:
-                x, z, sin, cos, aspect = camera
-                dx, dz = 35 * (key[0] + 0.5) - x, 35 * (key[1] + 0.5) - z
-                depth = dx * sin + dz * cos
-                if (
-                    depth < -58
-                    or depth > 300
-                    or abs(dx * cos - dz * sin) > max(0, depth) * aspect + 65
-                ):
-                    continue
-            if material != (texture, alpha_test, props, blend):
-                if lighting:
-                    lighting.material(texture, props)
-                if blend:
-                    gl.Enable(0x0BE2)
-                    gl.BlendFunc(0x0302, 0x0303)
-                    gl.DepthMask(False)
-                else:
-                    gl.Disable(0x0BE2)
-                    gl.DepthMask(True)
-                if texture:
-                    gl.Enable(0x0DE1)
-                    gl.BindTexture(0x0DE1, texture)
-                else:
-                    gl.Disable(0x0DE1)
-                if alpha_test:
-                    gl.Enable(0x0BC0)
-                    gl.AlphaFunc(0x0204, props.alpha_ref)  # GL_GREATER
-                else:
-                    gl.Disable(0x0BC0)
-                material = texture, alpha_test, props, blend
-            if part is not None and state is not None:
-                gl.PushMatrix()
-                pose_part(gl, part, state)
-                gl.DrawElements(4, count, 0x1405, offset)
-                gl.PopMatrix()
-            else:
-                gl.DrawElements(4, count, 0x1405, offset)
+        if self.track_batches is not None:
+            self.track_batches.draw(self, camera, lighting, shadow_center)
+        else:
+            self.draw_parts(cockpit, state, lighting, shadow_center is not None)
         gl.Disable(0x0DE1)
         gl.Disable(0x0BC0)
         gl.DepthMask(True)
@@ -309,6 +320,47 @@ class Geometry:
         gl.DisableClientState(0x8076)
         gl.BindBuffer(0x8892, 0)
         gl.BindBuffer(0x8893, 0)
+
+    def set_material(self, texture, alpha_test, props, blend, lighting):
+        gl = self.gl
+        if lighting:
+            lighting.material(texture, props)
+        if blend:
+            gl.Enable(0x0BE2)
+            gl.BlendFunc(0x0302, 0x0303)
+            gl.DepthMask(False)
+        else:
+            gl.Disable(0x0BE2)
+            gl.DepthMask(True)
+        if texture:
+            gl.Enable(0x0DE1)
+            gl.BindTexture(0x0DE1, texture)
+        else:
+            gl.Disable(0x0DE1)
+        if alpha_test:
+            gl.Enable(0x0BC0)
+            gl.AlphaFunc(0x0204, props.alpha_ref)
+        else:
+            gl.Disable(0x0BC0)
+
+    def draw_parts(self, cockpit, state, lighting, shadow):
+        gl = self.gl
+        material = None
+        for texture, alpha_test, _, cockpit_glass, part, props, caster, blend, count, offset in self.groups:
+            if shadow and (not caster or blend):
+                continue
+            if cockpit and cockpit_glass:
+                continue
+            if material != (texture, alpha_test, props, blend):
+                self.set_material(texture, alpha_test, props, blend, lighting)
+                material = texture, alpha_test, props, blend
+            if part is not None and state is not None:
+                gl.PushMatrix()
+                pose_part(gl, part, state)
+                gl.DrawElements(4, count, 0x1405, offset)
+                gl.PopMatrix()
+            else:
+                gl.DrawElements(4, count, 0x1405, offset)
 
     def close(self):
         self.gl.DeleteBuffers(5, self.ids)
@@ -393,10 +445,21 @@ def cjk_font(size):
     return font(size)
 
 
-def label(draw, x, y, text, size=14, color=(228, 237, 232), bold=False):
-    text = str(text)
+@lru_cache(maxsize=384)
+def label_mask(text, size, bold):
     face = cjk_font(size) if any(ord(char) >= 0x2e80 for char in text) else font(size, bold)
-    draw.text((x, y), text, font=face, fill=color, anchor="lt")
+    # Captions, units, gears and most numerical readouts repeat across frames.
+    # Keep layout offsets with the antialiased mask so bearings remain intact.
+    mask, offset = face.getmask2(text, mode="L", anchor="lt")
+    if not mask.size[0] or not mask.size[1]:
+        return None, offset
+    return Image.frombytes("L", mask.size, bytes(mask)), offset
+
+
+def label(draw, x, y, text, size=14, color=(228, 237, 232), bold=False):
+    mask, (dx, dy) = label_mask(str(text), size, bold)
+    if mask is not None:
+        draw.bitmap((x + dx, y + dy), mask, fill=color)
 
 
 def cockpit_pose(mesh_path, meshes):
@@ -445,10 +508,11 @@ class View:
     def __init__(self, sdl, window, sim):
         self.sdl, self.window, self.sim = sdl, window, sim
         self.gl = g = GL(sdl)
+        self.scene_target = SceneTarget(sdl, getattr(sim.args, "render_scale", None) or 100)
         from driving_lab.ui.app_overlay import AppOverlay
         self.apps_panel = AppOverlay(clipboard=sdl.clipboard_text)
         self.textures = Textures(g)
-        self.daylight = Daylight(sdl, g)
+        self.daylight = Daylight(sdl, g, getattr(sim.args, "shadows", None) or "high")
         self.sun = sunlight(sim.conditions, sim.args.track_dir)
         track_mesh = getattr(sim.track, "render_mesh", None)
         self.real_track = bool(track_mesh)
@@ -474,11 +538,9 @@ class View:
         self.driver = Geometry(g, driver_mesh, self.textures) if driver_mesh else None
         self.driver_angle = 0.
         self.instruments = Instruments(sim, self.textures)
-        self.tex = C.c_uint()
-        g.GenTextures(1, C.byref(self.tex))
-        g.BindTexture(0x0DE1, self.tex.value)
-        for param in (0x2801, 0x2800):
-            g.TexParameteri(0x0DE1, param, 0x2601)
+        self.panel_textures = []
+        self.panel_index = 0
+        self.hint_image = None
         g.Enable(0x0B71)
         g.DepthFunc(0x0203)
         self.center = np.asarray(sim.track.center, dtype=float)
@@ -573,7 +635,22 @@ class View:
     def panel(self, image, x, y):
         gl = self.gl
         w, h = image.size
-        gl.TexImage2D(0x0DE1, 0, 0x1908, w, h, 0, 0x1908, 0x1401, image.tobytes())
+        slot = self.panel_index
+        self.panel_index += 1
+        if slot == len(self.panel_textures):
+            handle = C.c_uint()
+            gl.GenTextures(1, C.byref(handle))
+            gl.BindTexture(0x0DE1, handle.value)
+            for param in (0x2801, 0x2800):
+                gl.TexParameteri(0x0DE1, param, 0x2601)
+            self.panel_textures.append((handle, None))
+        handle, previous = self.panel_textures[slot]
+        gl.BindTexture(0x0DE1, handle.value)
+        if previous is None or previous.size != image.size:
+            gl.TexImage2D(0x0DE1, 0, 0x1908, w, h, 0, 0x1908, 0x1401, image.tobytes())
+        elif previous is not image:
+            gl.TexSubImage2D(0x0DE1, 0, 0, 0, w, h, 0x1908, 0x1401, image.tobytes())
+        self.panel_textures[slot] = (handle, image)
         gl.Begin(7)
         for u, v in ((0, 0), (0, 1), (1, 1), (1, 0)):
             gl.TexCoord2f(u, v)
@@ -587,7 +664,8 @@ class View:
         w, h = max(1, width.value), max(1, height.value)
         self.size = w, h
         st = self.sim.state
-        g.Viewport(0, 0, w, h)
+        render_w, render_h = self.scene_target.begin(w, h)
+        g.Viewport(0, 0, render_w, render_h)
         g.ClearColor(0.63, 0.74, 0.79, 1)
         g.Clear(0x4100)
         view, ground, body = self.projection(w, h, camera, st)
@@ -606,11 +684,12 @@ class View:
                 g.BindBuffer(0x8892, buffer)
                 g.BufferData(0x8892, data.nbytes, data.ctypes.data, 0x88E8)
             g.BindBuffer(0x8892, 0)
-        use_shadows = camera != "map" and self.real_track
+        use_shadows = camera != "map" and self.real_track and bool(self.daylight.resolution)
         light = np.eye(4)
         if use_shadows:
             light = self.daylight.shadows(self.track, self.car, self.driver, st, body, ground, self.sun)
-            g.Viewport(0, 0, w, h)
+            self.scene_target.bind()
+            g.Viewport(0, 0, render_w, render_h)
             self.projection(w, h, camera, st)
         self.daylight.begin(self.view_matrix, light, self.sun, use_shadows)
         self.track.draw(view, lighting=self.daylight)
@@ -646,6 +725,7 @@ class View:
                 g.Vertex3f(x, 0, z)
             g.End()
             g.PopMatrix()
+        self.scene_target.present(g, w, h)
         g.MatrixMode(0x1701)
         g.LoadIdentity()
         g.Ortho(0, w, h, 0, -1, 1)
@@ -653,7 +733,7 @@ class View:
         g.LoadIdentity()
         g.Disable(0x0B71)
         g.Enable(0x0DE1)
-        g.BindTexture(0x0DE1, self.tex.value)
+        self.panel_index = 0
         g.Enable(0x0BE2)
         g.BlendFunc(0x0302, 0x0303)
         g.Color4ub(255, 255, 255, 255)
@@ -752,10 +832,11 @@ class View:
             label(d, 415, 67, f"+{st.penalty_s:g} s", 13, color=(255, 194, 110))
         self.panel(hud, 8, h - 110)
         if w >= 820:
-            im = Image.new("RGBA", (212, 30), (16, 24, 29, 199))
-            d = ImageDraw.Draw(im)
-            label(d, 9, 9, f'{keys["camera"]}  Camera     {keys["help"]}  Controls', 12)
-            self.panel(im, w - im.width - 16, h - 42)
+            if self.hint_image is None:
+                self.hint_image = Image.new("RGBA", (212, 30), (16, 24, 29, 199))
+                label(ImageDraw.Draw(self.hint_image), 9, 9,
+                      f'{keys["camera"]}  Camera     {keys["help"]}  Controls', 12)
+            self.panel(self.hint_image, w - self.hint_image.width - 16, h - 42)
         if calibration or help_open or paused or (self.sim.use_scripted_input and not message):
             if calibration:
                 lines = [
@@ -816,8 +897,10 @@ class View:
     def close(self):
         if self.driver is not None:
             self.driver.close()
+        self.scene_target.close()
         self.daylight.close()
         self.car.close()
         self.track.close()
-        self.gl.DeleteTextures(1, C.byref(self.tex))
+        for handle, _ in self.panel_textures:
+            self.gl.DeleteTextures(1, C.byref(handle))
         self.textures.close()

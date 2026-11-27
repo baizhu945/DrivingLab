@@ -5,9 +5,11 @@ import ctypes.util
 import sys
 import glob
 import json
+import math
 import os
 import tempfile
-from dataclasses import asdict, dataclass
+import struct
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 
@@ -56,6 +58,8 @@ class SDL:
             "JoystickNumAxes": (i, p),
             "JoystickGetButton": (C.c_uint8, p, i),
             "JoystickNumButtons": (i, p),
+            "JoystickNumHats": (i, p),
+            "JoystickGetHat": (C.c_uint8, p, i),
             "JoystickUpdate": (None,),
             "JoystickInstanceID": (i, p),
             "JoystickGetDeviceInstanceID": (i, i),
@@ -121,6 +125,7 @@ class Device:
     buttons: int
     joystick: int
     controller: int
+    hats: list[int] = field(default_factory=list)
 
 
 class Devices:
@@ -162,6 +167,7 @@ class Devices:
                 self.sdl.JoystickNumButtons(joy),
                 joy,
                 pad,
+                [self.sdl.JoystickGetHat(joy, h) for h in range(self.sdl.JoystickNumHats(joy))],
             )
 
     def close_device(self, d):
@@ -188,6 +194,47 @@ class Devices:
             for a in range(d.axes)
         }
 
+    def button_edges(self, kind, raw):
+        """Translate a raw SDL joystick event into physical button/POV transitions."""
+        if kind not in (JOY_BUTTON_DOWN, JOY_BUTTON_UP, JOY_HAT):
+            return ()
+        instance, number, value = struct.unpack_from("=iBB", raw, 8)
+        device = self.items.get(instance)
+        if device is None:
+            return ()
+        if kind != JOY_HAT:
+            return ((device, number, kind == JOY_BUTTON_DOWN),)
+        if number >= len(device.hats):
+            return ()
+        old = device.hats[number]
+        device.hats[number] = value
+        if old == value:
+            return ()
+        edges = []
+        if old in HAT_NAMES:
+            edges.append((device, hat_control(number, old), False))
+        if value in HAT_NAMES:
+            edges.append((device, hat_control(number, value), True))
+        return edges
+
+    def held_buttons(self):
+        """Physical snapshot used when starting capture and for devices without edge events."""
+        result = set()
+        for device in self.items.values():
+            result.update((device.token, n) for n in range(device.buttons)
+                          if self.sdl.JoystickGetButton(device.joystick, n))
+            for n in range(len(device.hats)):
+                direction = self.sdl.JoystickGetHat(device.joystick, n)
+                if direction in HAT_NAMES:
+                    result.add((device.token, hat_control(n, direction)))
+        return result
+
+    def button_down(self, device, control):
+        if isinstance(control, int):
+            return control < device.buttons and bool(self.sdl.JoystickGetButton(device.joystick, control))
+        index, direction = hat_parts(control)
+        return index < len(device.hats) and self.sdl.JoystickGetHat(device.joystick, index) == direction
+
     def default_pad_button(self, role, pad_map=None):
         mapping = DEFAULT_BUTTONS if pad_map is None else pad_map
         if role in mapping:
@@ -196,6 +243,8 @@ class Devices:
                 binding = self.sdl.GameControllerGetBindForButton(dev.controller, mapping[role])
                 if binding.kind == 1:  # SDL_CONTROLLER_BINDTYPE_BUTTON
                     return dev.token, binding.index
+                if binding.kind == 3 and binding.mask in HAT_NAMES:  # SDL_CONTROLLER_BINDTYPE_HAT
+                    return dev.token, hat_control(binding.index, binding.mask)
         return None
 
     @property
@@ -211,6 +260,9 @@ class Binding:
     high: int
     deadzone: float = 0.04
     center: float | None = None
+    # Wheel angle at each sampled point, measured from the centre. A missing
+    # reference preserves proportional steering for old profiles and gamepads.
+    reference_degrees: float | None = None
 
     def validate(self, role):
         if role not in ("steer", "throttle", "brake") or self.axis < 0:
@@ -230,17 +282,31 @@ class Binding:
             raise ValueError(
                 "Steering center must be strictly between its two endpoints"
             )
+        if self.reference_degrees is not None and (
+            role != "steer" or not isinstance(self.reference_degrees, (float, int))
+            or not math.isfinite(self.reference_degrees) or self.reference_degrees <= 0
+        ):
+            raise ValueError("Steering reference must be a positive, finite angle in degrees")
         return self
+
+    def _steer_fraction(self, raw):
+        middle = self.center if self.center is not None else (self.low + self.high) / 2
+        left = (raw - middle) * (self.high - middle) >= 0
+        return (raw - middle) / ((self.high - middle) if left else (middle - self.low))
+
+    def steer_degrees(self, raw, car_lock):
+        if self.reference_degrees is None:
+            return self.value("steer", raw) * car_lock
+        # Extrapolate beyond the sampled angle, independently on each side.
+        # A centre dead band suppresses jitter without rescaling the rest of the travel.
+        fraction = self._steer_fraction(raw)
+        if abs(fraction) <= self.deadzone:
+            return 0.
+        return max(-car_lock, min(car_lock, fraction * self.reference_degrees))
 
     def value(self, role, raw):
         if role == "steer":
-            middle = (
-                self.center if self.center is not None else (self.low + self.high) / 2
-            )
-            high_side = (raw - middle) * (self.high - middle) >= 0
-            v = (raw - middle) / (
-                (self.high - middle) if high_side else (middle - self.low)
-            )
+            v = self._steer_fraction(raw)
         else:
             v = (raw - self.low) / (self.high - self.low)
         v = max(-1 if role == "steer" else 0, min(1, v))
@@ -261,7 +327,32 @@ DEFAULT_KEYS = {
 }
 EXTRA_ACTIONS = ("extra_a", "extra_c", "extra_d")
 DEFAULT_BUTTONS = {"enable": 0, "neutral": 1, "forward": 3, "reverse": 4}
-DEVICE_ACTIONS = (*DEFAULT_BUTTONS, *EXTRA_ACTIONS, "shift_up", "shift_down", "camera", "pause")
+DRIVE_ACTIONS = (*DEFAULT_BUTTONS, *EXTRA_ACTIONS, "shift_up", "shift_down")
+DEVICE_ACTIONS = tuple(DEFAULT_KEYS)
+JOY_HAT, JOY_BUTTON_DOWN, JOY_BUTTON_UP = 0x602, 0x603, 0x604
+PAD_BUTTON_DOWN, PAD_BUTTON_UP = 0x651, 0x652
+BUTTON_EVENTS = (JOY_HAT, JOY_BUTTON_DOWN, JOY_BUTTON_UP, PAD_BUTTON_DOWN, PAD_BUTTON_UP)
+HAT_NAMES = {1: "↑", 3: "↗", 2: "→", 6: "↘", 4: "↓", 12: "↙", 8: "←", 9: "↖"}
+
+
+def hat_control(index, direction):
+    return f"hat{index}.{direction}"
+
+
+def hat_parts(control):
+    prefix, dot, direction = control.partition(".")
+    if not (dot and prefix.startswith("hat") and prefix[3:].isascii() and prefix[3:].isdigit()
+            and direction.isascii() and direction.isdigit() and int(direction) in HAT_NAMES):
+        raise ValueError(f"无效的方向帽绑定：{control}")
+    return int(prefix[3:]), int(direction)
+
+
+def control_label(control):
+    if isinstance(control, int):
+        return f"按钮 {control + 1}"
+    index, direction = hat_parts(control)
+    return f"方向帽 {index + 1} {HAT_NAMES[direction]}"
+
 RESERVED_KEYS = {"Escape", "F2"}
 
 # SDL modifier masks and their left/right physical scancodes. Lock states never
@@ -389,8 +480,8 @@ def keyboard_bindings(config, defaults=None):
 def parse_axis(text):
     role, spec = text.split("=", 1)
     fields = spec.split(":")
-    if len(fields) not in (4, 5, 6):
-        raise ValueError("Use ROLE=DEVICE:AXIS:LOW:HIGH[:DEADZONE[:CENTER]]")
+    if len(fields) not in (4, 5, 6, 7):
+        raise ValueError("Use ROLE=DEVICE:AXIS:LOW:HIGH[:DEADZONE[:CENTER[:REFERENCE_DEG]]]")
     device, axis, low, high, *extra = fields
     b = Binding(device, int(axis), int(low), int(high), *(float(x) for x in extra))
     return role, b.validate(role)
@@ -399,9 +490,33 @@ def parse_axis(text):
 def parse_button(text):
     role, spec = text.split("=", 1)
     device, button = spec.rsplit(":", 1)
-    if role not in DEVICE_ACTIONS or int(button) < 0:
-        raise ValueError(f"Invalid button role or number: {text}")
-    return role, (device, int(button))
+    if role not in DEVICE_ACTIONS or not device:
+        raise ValueError(f"Invalid button role or device: {text}")
+    if button.startswith("hat"):
+        control = hat_control(*hat_parts(button))
+    else:
+        control = int(button)
+        if control < 0:
+            raise ValueError(f"Invalid button number: {text}")
+    return role, (device, control)
+
+
+
+def button_bindings(config):
+    raw = config.get("buttons", {})
+    if not isinstance(raw, dict):
+        raise ValueError("buttons 应为驾驶动作到外设输入的映射")
+    result = {}
+    for role, entry in raw.items():
+        if role not in DEVICE_ACTIONS:
+            raise ValueError(f"未知的驾驶操作：{role}")
+        if entry is None:
+            result[role] = None
+        elif isinstance(entry, (tuple, list)) and len(entry) == 2:
+            _, result[role] = parse_button(f"{role}={entry[0]}:{entry[1]}")
+        else:
+            raise ValueError(f"无效的外设按钮绑定：{role}")
+    return result
 
 
 class Inputs:
@@ -437,12 +552,7 @@ class Inputs:
             self.key_codes[role] = codes
         for role, b in config.get("axes", {}).items():
             self.bindings[role] = Binding(**b).validate(role)
-        for role, v in config.get("buttons", {}).items():
-            if v is None and role in DEVICE_ACTIONS:
-                self.buttons[role] = None
-            else:
-                name, binding = parse_button(f"{role}={v[0]}:{v[1]}")
-                self.buttons[name] = binding
+        self.buttons = button_bindings(config)
         self.bindings.update(map(parse_axis, args.axis))
         self.buttons.update(map(parse_button, args.button))
         self.cli_buttons = dict(map(parse_button, args.button))
@@ -470,28 +580,51 @@ class Inputs:
             self.manual_gear = None
             self.gear = {"forward": 1, "neutral": 0, "reverse": -1}[role]
 
-    def update_buttons(self, suppress=False):
+    def button_event(self, kind, raw):
+        """Consume queued press/release pairs in SDL order, including short encoder pulses."""
+        transitions = []
+        if kind in (PAD_BUTTON_DOWN, PAD_BUTTON_UP):
+            instance, button = struct.unpack_from("=iB", raw, 8)
+            device = self.devices.items.get(instance)
+            if device and device.controller and device.controller == self.devices.pad:
+                transitions.extend((role, kind == PAD_BUTTON_DOWN) for role, n in self.pad_map.items()
+                                   if role not in self.buttons and n == button)
+        else:
+            for device, control, down in self.devices.button_edges(kind, raw):
+                for role, binding in self.buttons.items():
+                    if binding and binding[0] in (device.token, str(device.index)) and binding[1] == control:
+                        transitions.append((role, down))
+        presses = []
+        for role, down in transitions:
+            if down:
+                if role not in self.previous_buttons:
+                    presses.append(role)
+                self.previous_buttons.add(role)
+            else:
+                self.previous_buttons.discard(role)
+        return presses
+
+    def poll_button_presses(self):
         active = set()
         pad = self.devices.pad
-        sdl = self.devices.sdl
         for role in DEVICE_ACTIONS:
             if role in self.buttons:
-                if self.buttons[role] is None:
-                    continue
-                sel, btn = self.buttons[role]
-                d = self.devices.lookup(sel)
-                pressed = (
-                    d and btn < d.buttons and sdl.JoystickGetButton(d.joystick, btn)
-                )
-            else:
-                pressed = role in self.pad_map and pad and sdl.GameControllerGetButton(pad, self.pad_map[role])
-            if pressed:
+                binding = self.buttons[role]
+                if binding:
+                    device = self.devices.lookup(binding[0])
+                    if device and self.devices.button_down(device, binding[1]):
+                        active.add(role)
+            elif role in self.pad_map and pad and self.devices.sdl.GameControllerGetButton(pad, self.pad_map[role]):
                 active.add(role)
         pressed = active - self.previous_buttons
-        if not suppress:
-            for role in sorted(pressed - {"camera", "pause"}):
-                self.action(role)
         self.previous_buttons = active
+        return pressed
+
+    def update_buttons(self, suppress=False):
+        pressed = self.poll_button_presses()
+        if not suppress:
+            for role in sorted(pressed.intersection(DRIVE_ACTIONS)):
+                self.action(role)
         return pressed
 
     def key_action(self, code, sdl_modifiers):
@@ -508,6 +641,8 @@ class Inputs:
         modifiers = sum(bits for bits, left, right in KEY_MODIFIERS.values() if keys[left] or keys[right])
 
         def pressed(role):
+            if role in self.previous_buttons:
+                return True
             for code, required in self.key_codes[role]:
                 if not keys[code]:
                     continue
@@ -527,24 +662,18 @@ class Inputs:
         pad = self.devices.pad
         if pad:
             raw = sdl.GameControllerGetAxis(pad, 0)
-            hardware["steer"] = Binding("", 0, 32767, -32768, 0.08, 0).value(
-                "steer", raw
-            )
+            hardware["steer"] = Binding("", 0, 32767, -32768, 0.08, 0).steer_degrees(raw, lock)
             for role, index in [("throttle", 5), ("brake", 4)]:
                 hardware[role] = max(0, sdl.GameControllerGetAxis(pad, index) / 32767)
         for role, binding in self.bindings.items():
             dev = self.devices.lookup(binding.device)
-            hardware[role] = (
-                binding.value(role, sdl.JoystickGetAxis(dev.joystick, binding.axis))
-                if dev and binding.axis < dev.axes
-                else 0.0
-            )
+            hardware[role] = 0.
+            if dev and binding.axis < dev.axes:
+                raw = sdl.JoystickGetAxis(dev.joystick, binding.axis)
+                hardware[role] = binding.steer_degrees(raw, lock) if role == "steer" else binding.value(role, raw)
         return {
             **self.extras,
-            "steer_deg": (
-                self.key_steer if abs(self.key_steer) > 0.001 else hardware["steer"]
-            )
-            * lock,
+            "steer_deg": self.key_steer * lock if abs(self.key_steer) > 0.001 else hardware["steer"],
             "throttle": max(self.key_gas, hardware["throttle"]),
             "brake": max(self.key_brake, hardware["brake"]),
             "enabled": self.enabled,
@@ -560,17 +689,18 @@ class Inputs:
 
 
 class Calibration:
-    prompts = (
-        "Center the wheel and release both pedals.",
-        "Turn fully RIGHT and hold.",
-        "Turn fully LEFT and hold.",
-        "Press only the THROTTLE fully and hold.",
-        "Release throttle, press only the BRAKE fully and hold.",
-    )
-
-    def __init__(self, controls):
+    def __init__(self, controls, reference_degrees=90., full_travel=False, include_pedals=True):
         self.controls, self.stage = controls, 0
         self.base, self.learned, self.error = {}, {}, ""
+        self.reference_degrees = reference_degrees
+        turn = "fully" if full_travel or reference_degrees is None else f"{reference_degrees:g} degrees"
+        self.prompts = (
+            "Center the wheel and release both pedals.",
+            f"From center, turn {turn} RIGHT and hold.",
+            f"From center, turn {turn} LEFT and hold.",
+        )
+        if include_pedals:
+            self.prompts += ("Press only the THROTTLE fully and hold.", "Release throttle, press only the BRAKE fully and hold.")
 
     def capture(self):
         values = self.controls.devices.snapshot()
@@ -584,12 +714,16 @@ class Calibration:
                 self.error = "Wheel disconnected. Press F2 to cancel."
                 return False
             key = self.wheel
+            if abs(values[key] - self.base[key]) < 256:
+                self.error = "Too little LEFT steering travel detected."
+                return False
             try:
                 self.learned["steer"] = Binding(
-                    *key, self.right, values[key], 0.035, self.base[key]
+                    *key, self.right, values[key], 0. if self.reference_degrees is not None else .035,
+                    self.base[key], self.reference_degrees
                 ).validate("steer")
             except ValueError:
-                self.error = "Move the same wheel past center, fully LEFT."
+                self.error = "Move the same wheel past center to the requested LEFT position."
                 return False
         else:
             omit = {self.wheel} if self.stage > 2 else set()
@@ -600,7 +734,8 @@ class Calibration:
             key = max(
                 candidates, key=lambda k: abs(values[k] - self.base[k]), default=None
             )
-            if key is None or abs(values[key] - self.base[key]) < 4000:
+            minimum_travel = 256 if self.stage == 1 else 4000
+            if key is None or abs(values[key] - self.base[key]) < minimum_travel:
                 self.error = (
                     "Too little axis travel detected. Hold the requested position."
                 )
@@ -628,7 +763,7 @@ def list_devices():
             print("No SDL joystick devices detected.")
         for d in devices.items.values():
             print(
-                f"{d.index}: {d.name} | {d.axes} axes, {d.buttons} buttons | {d.token}"
+                f"{d.index}: {d.name} | {d.axes} axes, {d.buttons} buttons, {len(d.hats)} hats | {d.token}"
                 + (" | mapped gamepad" if d.controller else "")
             )
     finally:

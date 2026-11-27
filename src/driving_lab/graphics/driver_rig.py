@@ -108,6 +108,7 @@ class DriverRig:
         self.base = np.eye(4, dtype=np.float32)
         self.base[3, :3] = offset
         self.lock = lock
+        self.skin = None
 
     @classmethod
     def load(cls, library, car, skin):
@@ -169,6 +170,29 @@ class DriverRig:
         else:
             groups = [(dummy, np.eye(4), slice(None), 1.)]
         self.bindings.append(Binding(xyz, normals, groups))
+        self.skin = None
+
+    def _pack_skin(self):
+        """Flatten influences once, ordered by destination vertex for segmented sums."""
+        inverse, names, joints, vertices, positions, normals, weights = [], [], [], [], [], [], []
+        base = 0
+        for binding in self.bindings:
+            for bone, inverse_bind, indices, weight in binding.groups:
+                dest = np.arange(len(binding.positions))[indices]
+                joints.append(np.full(len(dest), len(names), dtype=np.intp))
+                vertices.append(base + dest)
+                positions.append(binding.positions[indices])
+                normals.append(binding.normals[indices])
+                weights.append(np.broadcast_to(weight, (len(dest), 1)))
+                inverse.append(inverse_bind)
+                names.append(bone)
+            base += len(binding.positions)
+        targets = np.concatenate(vertices)
+        order = np.argsort(targets, kind="stable")
+        starts = np.r_[0, 1 + np.flatnonzero(np.diff(targets[order]))]
+        w = np.concatenate(weights)[order].astype(np.float32)
+        return (names, np.asarray(inverse, dtype=np.float32), np.concatenate(joints)[order], starts,
+                np.concatenate(positions)[order] * w, np.concatenate(normals)[order] * w, w)
 
     def pose(self, steering_deg):
         # The first frame steers right. In the simulation left steering is positive.
@@ -183,14 +207,13 @@ class DriverRig:
             else:
                 local = self.rest.get(name, local)
             world[name] = local @ world[parent]
-        positions, normals = [], []
-        for binding in self.bindings:
-            xyz = np.zeros_like(binding.positions)
-            n = np.zeros_like(binding.normals)
-            for bone, inverse_bind, indices, weight in binding.groups:
-                matrix = inverse_bind @ world.get(bone, self.base)
-                xyz[indices] += weight * (binding.positions[indices] @ matrix[:3, :3] + matrix[3, :3])
-                n[indices] += weight * (binding.normals[indices] @ np.linalg.pinv(matrix[:3, :3]).T)
-            positions.append(xyz)
-            normals.append(n)
-        return np.concatenate(positions), np.concatenate(normals)
+        if self.skin is None:
+            self.skin = self._pack_skin()
+        names, inverse_bind, joints, starts, positions, normals, weights = self.skin
+        bones = np.array([world.get(name, self.base) for name in names], dtype=np.float32)
+        transforms = inverse_bind @ bones
+        linear = transforms[:, :3, :3]
+        normal_matrices = np.linalg.pinv(linear).transpose(0, 2, 1)
+        xyz = np.einsum("ni,nij->nj", positions, linear[joints]) + weights * transforms[joints, 3, :3]
+        n = np.einsum("ni,nij->nj", normals, normal_matrices[joints])
+        return np.add.reduceat(xyz, starts, axis=0), np.add.reduceat(n, starts, axis=0)
