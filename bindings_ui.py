@@ -5,50 +5,63 @@ from pathlib import Path
 from types import SimpleNamespace
 import tkinter as tk
 from tkinter import ttk
+from native_controls import canonical_key_name
 
-from native_controls import (Calibration, DEFAULT_BUTTONS, DEFAULT_KEYS, DEVICE_ACTIONS,
+from native_controls import (Calibration, DEFAULT_KEYS, DEVICE_ACTIONS,
                              Devices, RESERVED_KEYS, SDL, keyboard_bindings, read_profile,
-                             update_profile)
+                             update_profile, linked_defaults, pad_bindings)
 
 
 LABELS = {
+    "shift_up": "升挡", "shift_down": "降挡",
     "left": "左转", "right": "右转", "throttle": "油门", "brake": "制动",
     "enable": "驱动使能", "forward": "前进挡", "neutral": "空挡", "reverse": "倒挡",
     "extra_a": "模组开关 A", "extra_c": "模组开关 C", "extra_d": "模组开关 D",
     "camera": "切换驾驶视角", "pause": "暂停 / 继续", "reset": "重置车辆",
     "apps": "显示 / 隐藏插件", "help": "驾驶帮助",
 }
-PAD_NAMES = {"enable": "A", "neutral": "B", "forward": "Y", "reverse": "Back"}
+PAD_NAMES = ("A / ×", "B / ○", "X / □", "Y / △", "Back / Create", "Guide", "Start / Options",
+             "LS", "RS", "LB", "RB", "D-pad ↑", "D-pad ↓", "D-pad ←", "D-pad →")
 TK_KEYS = {
     "space": "Space", "Return": "Return", "BackSpace": "Backspace", "Delete": "Delete",
     "Prior": "PageUp", "Next": "PageDown", "Shift_L": "Left Shift", "Shift_R": "Right Shift",
     "Control_L": "Left Ctrl", "Control_R": "Right Ctrl", "Alt_L": "Left Alt", "Alt_R": "Right Alt",
     "KP_Enter": "Keypad Enter", "KP_Add": "Keypad +", "KP_Subtract": "Keypad -",
     "KP_Multiply": "Keypad *", "KP_Divide": "Keypad /", "KP_Decimal": "Keypad .",
+    "Super_L": "Left GUI", "Super_R": "Right GUI",
     **{f"KP_{n}": f"Keypad {n}" for n in range(10)},
 }
 NAMED_KEYS = {"Up", "Down", "Left", "Right", "Home", "End", "Insert", "Tab", "Escape",
               *(f"F{n}" for n in range(1, 25))}
+TK_MODIFIER_KEYS = {"Control_L", "Control_R", "Alt_L", "Alt_R", "Shift_L", "Shift_R",
+                    "Super_L", "Super_R"}
 
 
 def captured_name(event):
     name = event.keysym
     if name in TK_KEYS:
-        return TK_KEYS[name]
-    if name in NAMED_KEYS:
-        return name
-    if len(name) == 1 and name.isascii() and name.isalnum():
-        return name.upper()
-    if len(event.char) == 1 and event.char in "-=,.;/[]\\'`":
-        return event.char.upper()
-    return None
+        key = TK_KEYS[name]
+    elif name in NAMED_KEYS:
+        key = name
+    elif len(name) == 1 and name.isascii() and name.isalnum():
+        key = name.upper()
+    elif len(event.char) == 1 and event.char in "-=,.;/[]\\'`":
+        key = event.char
+    else:
+        return None
+    if name in TK_MODIFIER_KEYS:
+        return key
+    state = getattr(event, "state", 0)
+    modifiers = [label for label, bit in (("Ctrl", 4), ("Alt", 8), ("Shift", 1), ("GUI", 64)) if state & bit]
+    return "+".join([*modifiers, key])
 
 
 def bind_key(keys, role, name):
     if not name or name in RESERVED_KEYS:
         raise ValueError("Esc 和 F2 为保留按键，请选择其他键。")
+    name = canonical_key_name(name)
     for other, names in keys.items():
-        if other != role and name in names:
+        if other != role and any(canonical_key_name(k).casefold() == name.casefold() for k in names):
             raise ValueError(f"{name} 已用于「{LABELS[other]}」，请先清除原绑定。")
     keys[role] = [name]
 
@@ -60,7 +73,9 @@ def build_bindings_page(parent, controls_path):
     status = tk.StringVar(master=page)
     try:
         profile = read_profile(path)
-        keys = keyboard_bindings(profile)
+        source = linked_defaults(path)
+        keys = keyboard_bindings(profile, source)
+        pad_map = pad_bindings(source)
         buttons = dict(profile.get("buttons", {}))
         axes = dict(profile.get("axes", {}))
     except (ValueError, OSError, TypeError) as error:
@@ -97,10 +112,12 @@ def build_bindings_page(parent, controls_path):
                 binding = buttons.get(role)
                 if binding:
                     device = f"按钮 {binding[1]} · {binding[0][-6:]}"
-                elif role not in buttons and role in DEFAULT_BUTTONS:
-                    device = f"标准手柄 {PAD_NAMES[role]}"
+                elif role not in buttons and role in pad_map:
+                    device = f"标准手柄 {PAD_NAMES[pad_map[role]]}"
                 else:
                     device = "未绑定"
+            elif role in ("left", "right", "throttle", "brake") and not axes:
+                device = {"left": "左摇杆", "right": "左摇杆", "throttle": "RT / R2", "brake": "LT / L2"}[role]
             values = (" / ".join(keys[role]) or "未绑定", device)
             if table.exists(role):
                 table.item(role, values=values)
@@ -137,9 +154,10 @@ def build_bindings_page(parent, controls_path):
         if role is None:
             return
         dialog, _, message = capture_dialog(LABELS[role] + " · 键盘")
-        message.set("按下用于「" + LABELS[role] + "」的键。")
+        message.set("按下用于「" + LABELS[role] + "」的键或组合键。")
+        pending = None
 
-        def pressed(event):
+        def capture(event):
             if event.keysym == "Escape":
                 dialog.destroy()
                 return "break"
@@ -156,7 +174,21 @@ def build_bindings_page(parent, controls_path):
             dialog.destroy()
             return "break"
 
+        def pressed(event):
+            nonlocal pending
+            if event.keysym in TK_MODIFIER_KEYS:
+                pending = event.keysym
+                message.set("继续按主键组成快捷键，或单独松开以绑定修饰键。")
+                return "break"
+            pending = None
+            return capture(event)
+
+        def released(event):
+            if pending == event.keysym:
+                return capture(event)
+
         dialog.bind("<KeyPress>", pressed)
+        dialog.bind("<KeyRelease>", released)
 
     def hardware_dialog(calibrate):
         role = selected()
@@ -213,7 +245,7 @@ def build_bindings_page(parent, controls_path):
                 duplicate = None
                 for other in DEVICE_ACTIONS:
                     binding = (buttons[other] if other in buttons
-                               else devices.default_pad_button(other))
+                               else devices.default_pad_button(other, pad_map))
                     if other != role and binding and tuple(binding) == new[0]:
                         duplicate = other
                         break
@@ -240,14 +272,19 @@ def build_bindings_page(parent, controls_path):
         changed(section)
 
     def defaults():
-        keys.update(keyboard_bindings({}))
+        nonlocal source, pad_map
+        source = linked_defaults(path)
+        keys.update(keyboard_bindings({}, source))
+        pad_map = pad_bindings(source)
         buttons.clear()
         axes.clear()
         dirty.update(("keys", "buttons"))
         changed("axes")
 
     def save():
-        sections = {"keys": keys, "axes": axes, "buttons": buttons}
+        base_keys = keyboard_bindings({}, source)
+        stored_keys = {k: v for k, v in keys.items() if v != base_keys[k]} if source else keys
+        sections = {"keys": stored_keys, "axes": axes, "buttons": buttons}
         try:
             if dirty:
                 update_profile(path, {section: sections[section] for section in dirty})
@@ -267,5 +304,7 @@ def build_bindings_page(parent, controls_path):
     ttk.Button(footer, text="恢复默认", command=defaults).pack(side="right", padx=4)
     table.bind("<Double-Button-1>", capture_key)
     redraw()
+    if source:
+        status.set("默认键位来自本机神力科莎的控制配置。")
     table.selection_set("left")
     return page

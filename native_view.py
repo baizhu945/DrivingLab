@@ -709,13 +709,14 @@ class View:
                     "Driving controls",
                     f'{keys["throttle"]}  Throttle    {keys["brake"]}  Brake',
                     f'{keys["left"]}  Steer left    {keys["right"]}  Steer right',
-                    f'{keys["enable"]}  Input    {keys["forward"]} / {keys["neutral"]} / {keys["reverse"]}  Drive / neutral / reverse',
+                    f'{keys["shift_up"]} / {keys["shift_down"]}  Shift up / down    {keys["forward"]}  Select drive',
                     f'{keys["extra_a"]}  Extra A    {keys["extra_c"]}  Extra C    {keys["extra_d"]}  Extra D',
                     f'{keys["camera"]}  Camera    {keys["pause"]}  Pause    {keys["reset"]}  Reset',
-                    f'{keys["apps"]}  Apps    F2  Calibrate axes    Esc  Quit    {keys["help"]}  Close',
+                    f'{keys["apps"]}  Apps    F2  Calibrate axes    Esc  {"Pause" if self.ac_pause_menu else "Quit"}',
                 ]
             else:
-                lines = ["Paused" if paused else "Script playback"]
+                lines = (["暂停", "Esc 继续驾驶    Enter 结束会话"] if paused and self.ac_pause_menu
+                         else ["Paused" if paused else "Script playback"])
             im = Image.new(
                 "RGBA",
                 (

@@ -30,6 +30,25 @@ class KeyBindingsTest(unittest.TestCase):
         update_profile(self.path, {"keys": {"camera": ["Tab"]}})
         self.assertEqual(keyboard_bindings(read_profile(self.path))["camera"], ["Tab"])
 
+    def test_linked_default_preserves_profile_overrides_and_sequential_shift(self):
+        self.path.with_name("ac-controls.ini").write_text(
+            "[HEADER]\nINPUT_METHOD=X360\n[KEYBOARD]\nLEFT=37\n[GEARUP]\nKEY=0x55\nXBOXBUTTON=A\n"
+            "[GEARDN]\nKEY=0x4A\nXBOXBUTTON=X\n[__EXT_LIGHT_A]\nKEY=0x41\n")
+        update_profile(self.path, {"keys": {"shift_up": ["K"]}})
+        inputs = Inputs(self.devices, self.args)
+        self.assertEqual(inputs.key_names["shift_up"], ["K"])
+        self.assertEqual(inputs.key_names["extra_a"], ["A"])
+        self.assertEqual(inputs.pad_map["shift_up"], 0)
+        self.assertNotIn("enable", inputs.pad_map)
+        inputs.max_forward_gears = 2
+        for role, gear in (("shift_up", 1), ("shift_up", 2), ("shift_up", 2),
+                           ("shift_down", 1), ("shift_down", 0), ("shift_down", -1)):
+            inputs.action(role)
+            self.assertEqual(inputs.manual_gear, gear)
+            self.assertEqual(inputs.gear, min(gear, 1))
+        update_profile(self.path, {"keys": {}})
+        self.assertEqual(Inputs(self.devices,self.args).key_names["shift_up"], ["U"])
+
     def test_rebind_clear_conflict_and_runtime(self):
         keys = keyboard_bindings({})
         bind_key(keys, "left", "J")

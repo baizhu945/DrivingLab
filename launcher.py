@@ -178,6 +178,26 @@ def choose_content(library, start, preferred=None, *, session_start=None, contro
         book.add(page, text=title)
     setup_page = build_setup_page(setup, library)
     controls_ready = False
+    profile_path = Path(controls_path or library.root / "controls.json")
+    driving_hint = tk.StringVar()
+
+    def show_driving_keys():
+        from native_controls import keyboard_bindings, linked_defaults, read_profile
+        try:
+            keys = keyboard_bindings(read_profile(profile_path), linked_defaults(profile_path))
+        except (ValueError, OSError) as error:
+            driving_hint.set(f"无法读取驾驶键位：{error}")
+            return
+        arrows = {"Up": "↑", "Down": "↓", "Left": "←", "Right": "→"}
+        def first(names):
+            return arrows.get(names[0], names[0]) if names else "未绑定"
+        drive = first(keys["shift_up"] or keys["forward"])
+        brake, gas = first(keys["brake"]), first(keys["throttle"])
+        hint = f"起步    挂前进挡 {drive}    ·    油门 {gas}    ·    制动 {brake}"
+        car = cars.selection()
+        if car and car.mesh and (car.mesh.parent / "data/script.lua").is_file():
+            hint += f"\n若车辆要求 R2D：按住制动 {brake}，点按 Extra A（{first(keys['extra_a'])}）后再加速。"
+        driving_hint.set(hint)
 
     def show_page(event=None):
         nonlocal controls_ready
@@ -188,6 +208,8 @@ def choose_content(library, start, preferred=None, *, session_start=None, contro
             apps_page.refresh()
         elif book.select() == str(history):
             laps_page.refresh()
+        elif book.select() == str(session):
+            show_driving_keys()
 
     book.bind("<<NotebookTabChanged>>", show_page)
     session.columnconfigure((0, 1), weight=1, uniform="model")
@@ -230,6 +252,8 @@ def choose_content(library, start, preferred=None, *, session_start=None, contro
     ttk.Label(options, text="起始位置").pack(side="left", padx=(0, 10))
     spawn = ttk.Combobox(options, state="readonly", width=24)
     spawn.pack(side="left")
+    ttk.Label(session, textvariable=driving_hint, justify="left", wraplength=680).grid(
+        row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
     available_spawns = []
 
     def changed_spawn(event):
@@ -270,6 +294,7 @@ def choose_content(library, start, preferred=None, *, session_start=None, contro
             schedule("locations", start_locations, item.track_dir)
         else:
             setup_page.select_car(item)
+            show_driving_keys()
 
     def poll_jobs():
         for name, future in list(jobs.items()):

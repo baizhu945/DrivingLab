@@ -87,7 +87,10 @@ def run_ui(sim, args):
         s.GL_SetSwapInterval(0)
         devices = Devices(s)
         inputs = Inputs(devices, args)
+        if sim.driveline:
+            inputs.max_forward_gears = len(sim.driveline.ratios)
         view = View(s, window, sim)
+        view.ac_pause_menu = bool(inputs.defaults)
         view.key_labels = {role: " / ".join(keys) or "—" for role, keys in inputs.key_names.items()}
         event = C.create_string_buffer(64)
         frames = 0
@@ -120,14 +123,19 @@ def run_ui(sim, args):
                     devices.refresh()
                 elif kind == 0x300 and event[13] == b"\x00":
                     (key,) = struct.unpack_from("=i", event.raw, 16)
-                    action = inputs.key_actions.get(key)
+                    modifiers, = struct.unpack_from("=H", event.raw, 24)
+                    action = inputs.key_action(key, modifiers)
                     if key == 41:
                         if calibration:
                             calibration = None
                         elif show_help:
                             show_help = False
+                        elif view.ac_pause_menu:
+                            paused = not paused
                         else:
                             quit_request = True
+                    elif paused and view.ac_pause_menu and key in (40, 88):
+                        quit_request = True
                     elif key == 59 and not sim.use_scripted_input:
                         calibration = None if calibration else Calibration(inputs)
                     elif calibration:
@@ -153,6 +161,8 @@ def run_ui(sim, args):
             )
             if not calibration and "camera" in pressed:
                 camera_index += 1
+            if not calibration and not editing and "pause" in pressed:
+                paused = not paused
             keys = C.cast(s.GetKeyboardState(None), C.POINTER(C.c_uint8))
             if not (paused or calibration or quit_request or editing):
                 accumulator += elapsed

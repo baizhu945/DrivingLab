@@ -183,11 +183,12 @@ class Devices:
             for a in range(d.axes)
         }
 
-    def default_pad_button(self, role):
-        if role in DEFAULT_BUTTONS:
+    def default_pad_button(self, role, pad_map=None):
+        mapping = DEFAULT_BUTTONS if pad_map is None else pad_map
+        if role in mapping:
             dev = next((d for d in self.items.values() if d.controller), None)
             if dev:
-                binding = self.sdl.GameControllerGetBindForButton(dev.controller, DEFAULT_BUTTONS[role])
+                binding = self.sdl.GameControllerGetBindForButton(dev.controller, mapping[role])
                 if binding.kind == 1:  # SDL_CONTROLLER_BINDTYPE_BUTTON
                     return dev.token, binding.index
         return None
@@ -248,14 +249,47 @@ DEFAULT_KEYS = {
     "left": ("A", "Left"), "right": ("D", "Right"),
     "throttle": ("W", "Up"), "brake": ("S", "Down", "Space"),
     "enable": ("E",), "forward": ("F",), "neutral": ("N",), "reverse": ("B",),
+    "shift_up": (), "shift_down": (),
     "extra_a": ("Y",), "extra_c": ("C",), "extra_d": ("V",),
     "camera": ("F1", "Tab"), "pause": ("P",), "reset": ("R",),
     "apps": ("F3",), "help": ("H",),
 }
 EXTRA_ACTIONS = ("extra_a", "extra_c", "extra_d")
 DEFAULT_BUTTONS = {"enable": 0, "neutral": 1, "forward": 3, "reverse": 4}
-DEVICE_ACTIONS = (*DEFAULT_BUTTONS, *EXTRA_ACTIONS, "camera")
+DEVICE_ACTIONS = (*DEFAULT_BUTTONS, *EXTRA_ACTIONS, "shift_up", "shift_down", "camera", "pause")
 RESERVED_KEYS = {"Escape", "F2"}
+
+# SDL modifier masks and their left/right physical scancodes. Lock states never
+# change a binding. Keep a modifier usable as a single key for pedal mappings.
+KEY_MODIFIERS = {
+    "Ctrl": (0x00c0, 224, 228), "Alt": (0x0300, 226, 230),
+    "Shift": (0x0003, 225, 229), "GUI": (0x0c00, 227, 231),
+}
+MODIFIER_PREFIX = {name.casefold(): group for name, (group, _, _) in KEY_MODIFIERS.items()}
+MODIFIER_KEY = {code: group for group, left, right in KEY_MODIFIERS.values() for code in (left, right)}
+
+
+def split_key_name(name):
+    """Split modifier prefixes while keeping SDL names such as 'Keypad +' intact."""
+    key = name.strip()
+    mask = 0
+    while "+" in key:
+        prefix, _, rest = key.partition("+")
+        group = MODIFIER_PREFIX.get(prefix.strip().casefold())
+        if group is None:
+            break
+        if mask & group:
+            raise ValueError(f"重复的修饰键：{name}")
+        mask |= group
+        key = rest.strip()
+    if not key or key.casefold() in ("escape", "f2"):
+        raise ValueError(f"缺少主键或使用了保留按键：{name}")
+    return key, mask
+
+
+def canonical_key_name(name):
+    key, mask = split_key_name(name)
+    return "+".join([m for m, (bits, _, _) in KEY_MODIFIERS.items() if mask & bits] + [key])
 
 
 def read_profile(path):
@@ -284,7 +318,23 @@ def update_profile(path, sections):
             tmp.replace(path)
 
 
-def keyboard_bindings(config):
+def linked_defaults(profile):
+    from ac_bindings import read_ac_defaults
+    source = Path(profile).expanduser().with_name("ac-controls.ini")
+    return read_ac_defaults(source) if source.is_file() else {}
+
+
+def pad_bindings(defaults):
+    imported = defaults.get("pad_buttons", {})
+    taken = set(imported.values())
+    result = {role: button for role, button in DEFAULT_BUTTONS.items()
+              if role not in imported and button not in taken}
+    result.update({role: button for role, button in imported.items()
+                   if role in DEVICE_ACTIONS and button is not None})
+    return result
+
+
+def keyboard_bindings(config, defaults=None):
     overrides = config.get("keys", {})
     if not isinstance(overrides, dict):
         raise ValueError("keys 应为动作到按键列表的映射")
@@ -293,13 +343,21 @@ def keyboard_bindings(config):
         overrides = dict(overrides, apps=overrides["record"])
     result = {}
     used = set()
-    legacy = config.get("keys_version", 1) == 1
-    for role, defaults in DEFAULT_KEYS.items():
+    imported = (defaults or {}).get("keys", {})
+    legacy = not defaults and config.get("keys_version", 1) == 1
+    # An explicit local override takes priority over the linked AC defaults,
+    # including when AC later assigns a local shortcut to a different role.
+    priority = lambda role: 0 if role in overrides else 1 if role in imported else 2
+    for role in sorted(DEFAULT_KEYS, key=priority):
+        fallback = imported.get(role, DEFAULT_KEYS[role])
         if role == "camera" and legacy:
-            defaults = ("Tab",)
-        keys = overrides.get(role, list(defaults))
+            fallback = ("Tab",)
+        keys = overrides.get(role, list(fallback))
         if not isinstance(keys, list) or any(not isinstance(k, str) or not k for k in keys):
             raise ValueError(f"无效的按键列表：{role}")
+        keys = [canonical_key_name(k) for k in keys]
+        if defaults and role not in overrides:
+            keys = [k for k in keys if k.casefold() not in used]
         canonical = {k.casefold() for k in keys}
         if len(canonical) != len(keys) or used & canonical or canonical & {"escape", "f2"}:
             raise ValueError(f"重复绑定或保留按键：{role}")
@@ -336,20 +394,30 @@ class Inputs:
         self.bindings, self.buttons = {}, {}
         self.profile = Path(args.controls).expanduser()
         config = read_profile(self.profile)
-        self.key_names = keyboard_bindings(config)
+        self.defaults = linked_defaults(self.profile)
+        self.pad_map = pad_bindings(self.defaults)
+        self.key_names = keyboard_bindings(config, self.defaults)
+        self.max_forward_gears = 1
         self.key_codes = {}
         self.key_actions = {}
+        self.chord_actions = {}
+        self.chord_bases = set()
         for role, names in self.key_names.items():
             codes = []
             for name in names:
-                encoded = name.encode("utf-8")
+                base, modifiers = split_key_name(name)
+                encoded = base.encode("utf-8")
                 symbol = devices.sdl.GetKeyFromName(encoded)
                 # A display-less SDL session may lack a keyboard layout.
                 code = devices.sdl.GetScancodeFromKey(symbol) or devices.sdl.GetScancodeFromName(encoded)
-                if not 0 < code < 512 or code in self.key_actions or code in (41, 59):
+                if not 0 < code < 512 or (code, modifiers) in self.chord_actions or code in (41, 59):
                     raise ValueError(f"未知或重复的按键：{name}")
-                self.key_actions[code] = role
-                codes.append(code)
+                self.chord_actions[code, modifiers] = role
+                if modifiers:
+                    self.chord_bases.add(code)
+                else:
+                    self.key_actions[code] = role
+                codes.append((code, modifiers))
             self.key_codes[role] = codes
         for role, b in config.get("axes", {}).items():
             self.bindings[role] = Binding(**b).validate(role)
@@ -368,6 +436,7 @@ class Inputs:
     def reset(self):
         self.enabled = True
         self.gear = 0
+        self.manual_gear = None
         self.extras = dict.fromkeys(EXTRA_ACTIONS, False)
         self.key_steer = self.key_gas = self.key_brake = 0.0
 
@@ -376,7 +445,13 @@ class Inputs:
             self.enabled = not self.enabled
         elif role in self.extras:
             self.extras[role] = not self.extras[role]
+        elif role in ("shift_up", "shift_down"):
+            current = self.gear if self.manual_gear is None else self.manual_gear
+            step = 1 if role == "shift_up" else -1
+            self.manual_gear = min(self.max_forward_gears, max(-1, current + step))
+            self.gear = min(1, self.manual_gear)
         else:
+            self.manual_gear = None
             self.gear = {"forward": 1, "neutral": 0, "reverse": -1}[role]
 
     def update_buttons(self, suppress=False):
@@ -393,15 +468,20 @@ class Inputs:
                     d and btn < d.buttons and sdl.JoystickGetButton(d.joystick, btn)
                 )
             else:
-                pressed = role in DEFAULT_BUTTONS and pad and sdl.GameControllerGetButton(pad, DEFAULT_BUTTONS[role])
+                pressed = role in self.pad_map and pad and sdl.GameControllerGetButton(pad, self.pad_map[role])
             if pressed:
                 active.add(role)
         pressed = active - self.previous_buttons
         if not suppress:
-            for role in sorted(pressed - {"camera"}):
+            for role in sorted(pressed - {"camera", "pause"}):
                 self.action(role)
         self.previous_buttons = active
         return pressed
+
+    def key_action(self, code, sdl_modifiers):
+        mask = sum(bits for bits, left, right in KEY_MODIFIERS.values()
+                   if sdl_modifiers & bits and code not in (left, right))
+        return self.chord_actions.get((code, mask))
 
     def command(self, keys, dt, lock):
         sdl = self.devices.sdl
@@ -409,8 +489,17 @@ class Inputs:
         def approach(current, target, rate):
             return current + max(-rate * dt, min(rate * dt, target - current))
 
+        modifiers = sum(bits for bits, left, right in KEY_MODIFIERS.values() if keys[left] or keys[right])
+
         def pressed(role):
-            return any(keys[code] for code in self.key_codes[role])
+            for code, required in self.key_codes[role]:
+                if not keys[code]:
+                    continue
+                # Keep a held pedal or steering key active while a different
+                # key performs a chord. Shared base keys still match exactly.
+                if code not in self.chord_bases or (modifiers & ~MODIFIER_KEY.get(code, 0)) == required:
+                    return True
+            return False
 
         target = int(pressed("left")) - int(pressed("right"))
         self.key_steer = approach(self.key_steer, target, 2.5 if target else 4.5)
@@ -444,6 +533,7 @@ class Inputs:
             "brake": max(self.key_brake, hardware["brake"]),
             "enabled": self.enabled,
             "gear": self.gear,
+            "manual_gear": self.manual_gear,
         }
 
     def save(self):

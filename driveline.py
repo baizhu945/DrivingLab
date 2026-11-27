@@ -132,14 +132,21 @@ class Driveline:
     def drive(self, command, state, dt):
         gas = max(0., min(1., command.get("throttle", 0.))) if command.get("enabled", True) else 0.
         direction = command.get("gear", 1)
+        manual = command.get("manual_gear")
         if direction != 1:
             self.gear, self.shift_remaining = direction, 0.
+        elif manual is not None:
+            if type(manual) is not int or not 1 <= manual <= len(self.ratios):
+                raise ValueError("Manual forward gear is outside the gearbox range")
+            if manual != self.gear:
+                self.shift_remaining = (self.up_time if manual > self.gear else self.down_time) if self.gear > 0 else 0.
+                self.gear = manual
         elif self.gear < 1:
             self.gear, self.shift_remaining = 1, 0.
         spin = state.wheel_angular_speed_rad_s
         shaft = .5 * RPM_PER_RAD_S * (self.front_share * (spin[0] + spin[1])
                                       + (1 - self.front_share) * (spin[2] + spin[3]))
-        if self.gear > 0 and self.shift_remaining <= 0:
+        if manual is None and self.gear > 0 and self.shift_remaining <= 0:
             # A spinning or locked axle alone must not trigger a gear change.
             rolling = state.vx_mps * RPM_PER_RAD_S * (
                 self.front_share / self.radii[0] + (1-self.front_share) / self.radii[2])

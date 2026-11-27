@@ -154,7 +154,7 @@ class Simulation:
         forces = self.script_update(command)
         use_engine = self.driveline is not None and not (forces and self.car_script.engine_disconnected)
         if use_engine:
-            torques = self.driveline.drive(action, last, self.dt)
+            torques = self.driveline.drive(command, last, self.dt)
             if forces:
                 torques = tuple(a+b for a,b in zip(torques, self.car_script.wheel_torques))
             forces = dict(wheel_torques=torques)

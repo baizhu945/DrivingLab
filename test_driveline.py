@@ -60,3 +60,11 @@ class DrivelineTests(unittest.TestCase):
         self.assertIsNone(Driveline.from_car(None, Parameters()))
         self.trans.write_text("[GEARS]\nCOUNT=2\nGEAR_1=nan\n")
         self.assertIsNone(Driveline.from_car(self.car, Parameters()))
+
+    def test_sequential_gear_selection_suppresses_automatic_shifts(self):
+        self.drive(480, manual_gear=1)
+        self.assertEqual(self.box.gear, 1)
+        self.drive(240, manual_gear=2)
+        self.assertEqual(self.box.gear, 2)
+        self.drive(120, manual_gear=2)
+        self.assertEqual(self.box.gear, 2)

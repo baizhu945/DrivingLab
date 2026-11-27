@@ -19,6 +19,9 @@
 !/controls.py
 !/csp_config.py
 !/native_controls.py
+!/ac_bindings.py
+!/test_ac_bindings.py
+!/test_key_chords.py
 !/native_ui.py
 !/native_view.py
 !/test_native_controls.py
