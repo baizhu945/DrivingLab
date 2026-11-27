@@ -145,6 +145,7 @@ def choose_content(library, start, preferred=None, *, session_start=None, contro
     """Return the newly loaded simulation, or None after closing the launcher."""
     from bindings_ui import build_bindings_page
     from garage_setup import build_setup_page
+    from session_pages import AppsPage, LapsPage
 
     try:
         window = tk.Tk(className="DrivingLab")
@@ -170,7 +171,10 @@ def choose_content(library, start, preferred=None, *, session_start=None, contro
     session = ttk.Frame(book, padding=(0, 10, 0, 0))
     controls = ttk.Frame(book, padding=8)
     setup = ttk.Frame(book, padding=8)
-    for page, title in ((session, "驾驶"), (controls, "按键绑定"), (setup, "车辆调校")):
+    plugins = ttk.Frame(book, padding=12)
+    history = ttk.Frame(book, padding=12)
+    for page, title in ((session, "驾驶"), (controls, "按键绑定"), (setup, "车辆调校"),
+                        (plugins, "插件"), (history, "圈速记录")):
         book.add(page, text=title)
     setup_page = build_setup_page(setup, library)
     controls_ready = False
@@ -180,6 +184,10 @@ def choose_content(library, start, preferred=None, *, session_start=None, contro
         if book.select() == str(controls) and not controls_ready:
             build_bindings_page(controls, controls_path or library.root / "controls.json")
             controls_ready = True
+        elif book.select() == str(plugins):
+            apps_page.refresh()
+        elif book.select() == str(history):
+            laps_page.refresh()
 
     book.bind("<<NotebookTabChanged>>", show_page)
     session.columnconfigure((0, 1), weight=1, uniform="model")
@@ -215,6 +223,8 @@ def choose_content(library, start, preferred=None, *, session_start=None, contro
     cars = LibraryList(session, 0, "车辆", lambda: open_folder(library.cars_dir), lambda: selected("car"))
     tracks = LibraryList(session, 1, "赛道", lambda: open_folder(library.tracks_dir), lambda: selected("track"))
     panels = {"car": cars, "track": tracks}
+    apps_page = AppsPage(plugins, library, open_folder)
+    laps_page = LapsPage(history, library, lambda: (cars.selection(), tracks.selection()))
     options = ttk.Frame(session, padding=(0, 10, 0, 0))
     options.grid(row=1, column=0, columnspan=2, sticky="ew")
     ttk.Label(options, text="起始位置").pack(side="left", padx=(0, 10))
@@ -350,7 +360,15 @@ def choose_content(library, start, preferred=None, *, session_start=None, contro
         write_selection(prefs_path, dict(current_keys(), spawn=where))
         window.destroy()
 
-    ttk.Button(actions, text="刷新列表", command=refresh).grid(row=0, column=0)
+    def refresh_current(event=None):
+        if book.select() == str(plugins):
+            apps_page.refresh()
+        elif book.select() == str(history):
+            laps_page.refresh()
+        else:
+            refresh()
+
+    ttk.Button(actions, text="刷新列表", command=refresh_current).grid(row=0, column=0)
     issues_button = ttk.Button(actions, command=show_issues)
     issues_button.grid(row=0, column=1, padx=6)
     issues_button.grid_remove()
@@ -359,7 +377,7 @@ def choose_content(library, start, preferred=None, *, session_start=None, contro
     for panel in panels.values():
         panel.listbox.bind("<Return>", launch)
     launch_button.bind("<Return>", launch)
-    window.bind("<F5>", refresh)
+    window.bind("<F5>", refresh_current)
     window.bind("<Escape>", lambda event: window.destroy())
     try:
         refresh()

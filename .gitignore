@@ -18,8 +18,6 @@
 !/kn5.py
 !/controls.py
 !/csp_config.py
-!/recorder.py
-!/verify.py
 !/native_controls.py
 !/native_ui.py
 !/native_view.py
@@ -35,3 +33,16 @@
 /examples/*
 !/examples/line_follower.py
 !/examples/stdio_driver.py
+!/app_library.py
+!/app_runtime.py
+!/app_host.lua
+!/app_overlay.py
+!/session_apps.py
+!/session_pages.py
+!/lap_timing.py
+!/track_rules.py
+!/track_host.lua
+!/test_app_runtime.py
+!/test_app_library.py
+!/test_lap_timing.py
+!/test_track_rules.py

@@ -18,7 +18,7 @@ class CarScriptTests(unittest.TestCase):
         (data / "motor.lua").write_text("return ac.INIConfig.carData(0, 'settings.ini'):get('MOTOR','DEMAND',0)")
         args = SimpleNamespace(hz=100, track_dir=None, mesh=root/"car.kn5", vehicle_config=None,
                                csv=None, headless=True, controller=None, external=None, seconds=10,
-                               heading=None, spawn="grid", output=None)
+                               heading=None, spawn="grid", library_root=root/"library")
         sim = Simulation(args)
         self.addCleanup(sim.close)
         return sim

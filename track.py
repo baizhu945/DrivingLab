@@ -1,14 +1,16 @@
 """Native readers for an unpacked circuit and its public v7 AI spline."""
 
 import math
+import re
 import struct
+from dataclasses import dataclass
 from functools import lru_cache
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import numpy as np
 
 from kn5 import load_kn5
-from csp_config import replacements
+from csp_config import replacements, sections
 
 
 def base_kn5(directory, preferred=None):
@@ -39,6 +41,92 @@ def read_ai_bytes(stream, count):
     return data
 
 
+@dataclass(frozen=True)
+class TrackModel:
+    path: Path
+    position: tuple = (0., 0., 0.)
+    rotation: tuple = (0., 0., 0.)
+
+    def transform(self):
+        # AC manifest rotation is yaw, pitch, roll in degrees. KN5 uses row vectors.
+        yaw, pitch, roll = np.radians(self.rotation)
+        sy, sx, sz = np.sin([yaw, pitch, roll])
+        cy, cx, cz = np.cos([yaw, pitch, roll])
+        rz = np.array(((cz, sz, 0), (-sz, cz, 0), (0, 0, 1)))
+        rx = np.array(((1, 0, 0), (0, cx, sx), (0, -sx, cx)))
+        ry = np.array(((cy, 0, -sy), (0, 1, 0), (sy, 0, cy)))
+        transform = np.eye(4, dtype=np.float32)
+        transform[:3, :3] = rz @ rx @ ry
+        transform[3, :3] = self.position
+        return transform
+
+
+def _manifest_file(root, name):
+    path = PureWindowsPath(name.strip().strip('"'))
+    if path.anchor or '..' in path.parts or path.suffix.casefold() != '.kn5':
+        raise ValueError(f"无效的赛道模型文件名 {name!r}")
+    result = root
+    for part in path.parts:
+        exact = result / part
+        if exact.exists():
+            result = exact
+        else:
+            matches = [p for p in result.iterdir() if p.name.casefold() == part.casefold()]
+            if len(matches) != 1:
+                raise ValueError(f"找不到唯一的赛道模型：{name}")
+            result = matches[0]
+    result = result.resolve()
+    if not result.is_relative_to(root) or not result.is_file():
+        raise ValueError(f"赛道模型必须是赛道目录内的文件：{name}")
+    return result
+
+
+def track_models(directory):
+    root = Path(directory).resolve()
+    manifest = next((p for p in root.iterdir() if p.name.casefold() == 'models.ini'), None)
+    if manifest is None:
+        return (TrackModel(base_kn5(root)),)
+    models = {}
+    for section, fields in sections(manifest):
+        index = re.fullmatch(r"MODEL_(\d+)", section)
+        if not index:
+            continue
+        number = int(index[1])
+        if number in models or not fields.get('FILE'):
+            raise ValueError(f"models.ini 中的 {section} 重复或缺少 FILE")
+        vectors = []
+        for field in ('POSITION', 'ROTATION'):
+            try:
+                xyz = tuple(map(float, fields.get(field, '0,0,0').split(',')))
+                if len(xyz) != 3 or not all(map(math.isfinite, xyz)):
+                    raise ValueError
+            except ValueError:
+                raise ValueError(f"models.ini 中 {section} 的 {field} 需要三个有限数值") from None
+            vectors.append(xyz)
+        models[number] = TrackModel(_manifest_file(root, fields['FILE']), *vectors)
+    if not models:
+        raise ValueError("models.ini 缺少 MODEL_n 模型列表")
+    return tuple(models[n] for n in sorted(models))
+
+
+def _load_scene(models, geometry=False, texture_dir=None, overrides=None):
+    nodes, meshes = {}, []
+    info = dict(static=0, skinned=0, triangles=0)
+    for model in models:
+        parts, transforms, counts = load_kn5(model.path, geometry, textured=geometry,
+                                              texture_dir=texture_dir, material_overrides=overrides)
+        if any(model.position) or any(model.rotation):
+            transform = model.transform()
+            parts = [(part[0] @ transform[:3, :3] + transform[3, :3], *part[1:]) for part in parts]
+            transforms = {name: matrix @ transform for name, matrix in transforms.items()}
+        for name, matrix in transforms.items():
+            nodes.setdefault(name, matrix)
+        meshes.extend(parts)
+        for key in info:
+            info[key] += counts[key]
+    return meshes, nodes, info
+
+
 def _node_starts(nodes):
     starts = {}
     for kind, name in (("grid", "AC_START_0"), ("pits", "AC_PIT_0"),
@@ -52,9 +140,9 @@ def _node_starts(nodes):
 
 
 @lru_cache(maxsize=64)
-def _cached_starts(model, identity):
+def _cached_starts(models, identity):
     # The stat signature in the cache key changes when a mod is edited or replaced.
-    _, nodes, _ = load_kn5(model, geometry=False)
+    _, nodes, _ = _load_scene(models)
     return _node_starts(nodes)
 
 
@@ -62,9 +150,10 @@ def start_locations(track_dir):
     """Return the available starting positions without decoding textures or meshes."""
     if track_dir is None:
         return {"grid": (0., 0., 0.)}
-    model = base_kn5(track_dir)
-    stat = model.stat()
-    return dict(_cached_starts(model, (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)))
+    models = track_models(track_dir)
+    stamps = [m.path.stat() for m in models]
+    signature = tuple((s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns) for s in stamps)
+    return dict(_cached_starts(models, signature))
 
 
 def _select_start(starts, spawn):
@@ -92,15 +181,11 @@ class Track:
             self.gates = [(self._line[i], self._unit[i], 4.) for i in (0, len(t)//2)]
             return
         self.root = Path(track_dir).resolve()
-        model = base_kn5(self.root)
-        self.model_path = model
-        self.render_mesh, nodes, self.mesh_info = load_kn5(
-            model,
-            geometry,
-            textured=geometry,
-            texture_dir=self.root / "texture",
-            material_overrides=replacements(self.root / "extension/ext_config.ini"),
-        )
+        models = track_models(self.root)
+        self.model_paths = tuple(m.path for m in models)
+        self.model_path = self.model_paths[0]
+        self.render_mesh, nodes, self.mesh_info = _load_scene(
+            models, geometry, self.root / "texture", replacements(self.root / "extension/ext_config.ini"))
         with (self.root / "ai/fast_lane.ai").open("rb") as f:
             version, n, _, _ = struct.unpack("<4i", read_ai_bytes(f, 16))
             if version != 7 or not 3 <= n <= 100000:
@@ -142,6 +227,7 @@ class Track:
 
     def _set_line(self, line, widths):
         self.segment = None
+        self.lane_widths = widths
         self._line = line[:, [0, 2]]
         seg = np.roll(self._line, -1, axis=0) - self._line
         self._length = np.linalg.norm(seg, axis=1)

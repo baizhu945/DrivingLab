@@ -12,6 +12,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from garage_setup import read_ini
+from lap_timing import lap_text
 
 
 class GL:
@@ -376,6 +377,8 @@ class View:
     def __init__(self, sdl, window, sim):
         self.sdl, self.window, self.sim = sdl, window, sim
         self.gl = g = GL(sdl)
+        from app_overlay import AppOverlay
+        self.apps_panel = AppOverlay(clipboard=sdl.clipboard_text)
         self.textures = Textures(g)
         track_mesh = getattr(sim.track, "render_mesh", None)
         self.real_track = bool(track_mesh)
@@ -490,7 +493,7 @@ class View:
             gl.Vertex2f(x + u * w, y + v * h)
         gl.End()
 
-    def render(self, camera, cmd, paused, calibration, help_open):
+    def render(self, camera, cmd, paused, calibration, help_open, frame_dt=0.):
         g = self.gl
         width, height = C.c_int(), C.c_int()
         self.sdl.GL_GetDrawableSize(self.window, C.byref(width), C.byref(height))
@@ -561,26 +564,31 @@ class View:
         g.Enable(0x0BE2)
         g.BlendFunc(0x0302, 0x0303)
         g.Color4ub(255, 255, 255, 255)
+        keys = self.key_labels
+        timing = self.sim.timing
         if self.cached_title is None:
-            im = Image.new("RGBA", (320, 54), (23, 24, 27, 235))
+            im = Image.new("RGBA", (310, 104), (23, 24, 27, 235))
             d = ImageDraw.Draw(im)
-            d.rectangle((0, 0, 4, 53), fill=(214, 51, 53))
-            label(d, 15, 10, "Driving Lab", 17, bold=True)
-            label(
-                d, 16, 32, self.track_name.replace("_", " "), 12, color=(168, 190, 176)
-            )
+            d.rectangle((0, 0, 4, 103), fill=(214, 51, 53))
+            label(d, 14, 9, self.track_name.replace("_", " ")[:24], 15, bold=True)
             self.cached_title = im
         title = self.cached_title.copy()
-        recording = self.sim.recording
         d = ImageDraw.Draw(title)
-        indicator = (247, 111, 93) if recording else (158, 171, 167)
-        d.ellipse((235, 14, 243, 22), fill=indicator)
-        label(
-            d, 249, 11, "REC" if recording else "STOP", 13, color=indicator, bold=True
-        )
-        keys = self.key_labels
-        label(d, 249, 32, keys["record"], 11, color=(178, 180, 186))
-        self.panel(title, 18, 16)
+        label(d, 235, 10, f'{keys["apps"]} Apps', 12)
+        current = round(1000*(st.time_s-timing.started)) if timing.started is not None else None
+        label(d, 14, 36, "LAP  " + lap_text(current), 18, bold=True)
+        label(d, 178, 37, f"+{timing.rules.penalty_s:g} s", 16, color=(255, 194, 110))
+        last = timing.last
+        last_text = lap_text(last["adjusted_ms"]) if last else "—"
+        if last and not last["valid"]:
+            last_text += " INV"
+        label(d, 14, 68, "LAST   " + last_text, 13)
+        label(d, 158, 68, "BEST   " + lap_text(timing.best), 13)
+        if timing.rules.issues or timing.error:
+            label(d, 14, 87, str(timing.error or timing.rules.issues[0])[:45], 11, color=(255,180,96))
+        elif timing.rules.incidents:
+            label(d, 14, 87, timing.rules.incidents[-1]["reason"][:46], 11, color=(255,194,110))
+        self.panel(title, 12, 10)
         if camera != "map" and len(self.center) and w > 560:
             im = self.map_image.copy()
             d = ImageDraw.Draw(im)
@@ -670,7 +678,7 @@ class View:
                     f'{keys["enable"]}  Input    {keys["forward"]} / {keys["neutral"]} / {keys["reverse"]}  Drive / neutral / reverse',
                     f'{keys["extra_a"]}  Extra A    {keys["extra_c"]}  Extra C    {keys["extra_d"]}  Extra D',
                     f'{keys["camera"]}  Camera    {keys["pause"]}  Pause    {keys["reset"]}  Reset',
-                    f'{keys["record"]}  Record    F2  Calibrate axes    Esc  Quit    {keys["help"]}  Close',
+                    f'{keys["apps"]}  Apps    F2  Calibrate axes    Esc  Quit    {keys["help"]}  Close',
                 ]
             else:
                 lines = ["Paused" if paused else "Script playback"]
@@ -694,6 +702,7 @@ class View:
                     bold=i == 0,
                 )
             self.panel(im, (w - im.width) // 2, 90 if len(lines) > 1 else 16)
+        self.apps_panel.draw(self, self.sim.apps, frame_dt)
         g.Disable(0x0DE1)
         g.Disable(0x0BE2)
         g.Enable(0x0B71)

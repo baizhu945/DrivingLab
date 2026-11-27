@@ -80,6 +80,11 @@ class SDL:
             "GL_SwapWindow": (None, p),
             "GL_GetProcAddress": (p, s),
             "GetWindowFlags": (u, p),
+            "GetWindowSize": (None, p, p, p),
+            "StartTextInput": (None,),
+            "StopTextInput": (None,),
+            "GetClipboardText": (p,),
+            "free": (None, p),
         }
         for name, (result, *args) in functions.items():
             fn = getattr(self.lib, "SDL_" + name)
@@ -88,6 +93,15 @@ class SDL:
         self.SetHint(b"SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", b"1" if background_input else b"0")
         if self.Init(0x2000 | 0x4000 | (0x20 if video else 0)):
             raise RuntimeError(self.error())
+
+    def clipboard_text(self):
+        pointer = self.GetClipboardText()
+        if not pointer:
+            return ""
+        try:
+            return C.string_at(pointer).decode("utf-8", errors="replace")
+        finally:
+            self.free(pointer)
 
     def error(self):
         return (self.GetError() or b"Unknown SDL error").decode(errors="replace")
@@ -236,7 +250,7 @@ DEFAULT_KEYS = {
     "enable": ("E",), "forward": ("F",), "neutral": ("N",), "reverse": ("B",),
     "extra_a": ("Y",), "extra_c": ("C",), "extra_d": ("V",),
     "camera": ("F1", "Tab"), "pause": ("P",), "reset": ("R",),
-    "record": ("F3",), "help": ("H",),
+    "apps": ("F3",), "help": ("H",),
 }
 EXTRA_ACTIONS = ("extra_a", "extra_c", "extra_d")
 DEFAULT_BUTTONS = {"enable": 0, "neutral": 1, "forward": 3, "reverse": 4}
@@ -274,6 +288,9 @@ def keyboard_bindings(config):
     overrides = config.get("keys", {})
     if not isinstance(overrides, dict):
         raise ValueError("keys 应为动作到按键列表的映射")
+    # Preserve any chosen shortcut from profiles written before the apps panel.
+    if "apps" not in overrides and "record" in overrides:
+        overrides = dict(overrides, apps=overrides["record"])
     result = {}
     used = set()
     legacy = config.get("keys_version", 1) == 1

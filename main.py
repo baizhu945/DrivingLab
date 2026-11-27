@@ -5,20 +5,18 @@ import argparse
 import math
 from pathlib import Path
 import sys
-import tempfile
 from types import SimpleNamespace
 
 import numpy as np
 
-from controls import CAR_SWITCHES, CSVDriver, ExternalDriver, PythonDriver
+from content_library import ContentLibrary
+from controls import CSVDriver, ExternalDriver, PythonDriver
 from kn5 import load_kn5
-from recorder import Recorder
+from lap_timing import DeclaredPenalties, LapTiming
+from session_apps import SessionApps
+from track_rules import TrackRules
 from track import Track
 from vehicle import Vehicle
-
-
-ACTIONS = ("steer_deg", "throttle", "brake", "gear", "enabled")
-OBSERVATIONS = ("x", "z", "heading", "speed_kmh", "yaw_rate", "lap", "progress")
 
 
 class Simulation:
@@ -41,8 +39,16 @@ class Simulation:
         self.steer_lock_deg = self.vehicle.steer_lock
         self.csv = CSVDriver(args.csv) if args.csv else None
         self.use_scripted_input = bool(self.csv or args.controller or args.external)
-        self.driver = self.recorder = None
-        self.recording = False
+        self.root = ContentLibrary(getattr(args, "library_root", None)).root
+        self.car_dir = car_dir
+        if args.mesh:
+            car_key = args.mesh.name if car_dir == self.root / "cars" else car_dir.name
+        else:
+            car_key = ""
+        self.car_id = getattr(args, "car_key", car_key)
+        self.car_name = getattr(args, "car_label", self.car_id or "Demo car")
+        self.track_id = getattr(args, "track_key", args.track_dir.name if args.track_dir else "")
+        self.driver = self.apps = self.timing = None
         self.reset()
 
     def reset(self):
@@ -51,8 +57,8 @@ class Simulation:
             self.driver = PythonDriver(self.args.controller)
         elif self.args.external:
             self.driver = ExternalDriver(self.args.external)
-        self.tick, self.laps, self.next_gate = 0, 0, 0
-        self.crossed_start = self.finished = False
+        self.tick = 0
+        self.finished = False
         self.track.segment = None
         x, z, heading = self.track.start
         if self.args.spawn == "recorded":
@@ -71,13 +77,20 @@ class Simulation:
                 self.script_update({}, initializing=True)
             except (OSError, ValueError) as error:
                 self.disable_car_script(error)
+        rule_file = self.args.track_dir / "data/penalties.ini" if self.args.track_dir else None
+        if rule_file and rule_file.is_file():
+            rules = DeclaredPenalties(rule_file, self.track)
+        else:
+            rules = TrackRules(self.args.track_dir, self.car_dir, self.car_id or "default",
+                               self.track_id or "default", self.vehicle.parameters)
+        self.timing = LapTiming(self.track, rules, self.root, self.car_id, self.track_id)
         self.observe()
+        rules.update(self.state, 0., self.track.height_at(x, z))
+        self.apps = SessionApps(self.root, self.car_dir, self.car_name, self.state)
         duration = self.csv.duration if self.csv else math.inf
         if self.args.seconds is not None:
             duration = min(duration, self.args.seconds)
         self.limit = math.ceil(duration / self.dt) if math.isfinite(duration) else math.inf
-        if self.args.output:
-            self.toggle_recording()
 
     def disable_car_script(self, error):
         self.car_script = None
@@ -131,38 +144,25 @@ class Simulation:
         last = self.state
         forces = self.script_update(command)
         s = self.state = SimpleNamespace(**self.vehicle.step(**action, **forces))
-        if self.track.crossing((last.x,last.z),(s.x,s.z),self.next_gate) is not None:
-            if self.next_gate == 0:
-                self.laps += int(self.crossed_start)
-                self.crossed_start = True
-            self.next_gate = (self.next_gate+1) % len(self.track.gates)
-        s.lap = self.laps
         self.tick += 1
+        s.lap = self.timing.completed
         self.observe()
-        if self.recorder:
-            if self.script_dir:
-                action.update({k: bool(command.get(k)) for k in CAR_SWITCHES})
-            self.recorder.record(self.tick, self.tick*self.dt, action, {k:getattr(s,k) for k in OBSERVATIONS})
+        self.timing.advance(last, s, self.dt)
+        s.lap = self.timing.completed
+        s.penalty_s = self.timing.rules.penalty_s
+        self.observation.update(lap=s.lap, penalty_s=s.penalty_s, last_lap=self.timing.last)
+        self.apps.update(s, self.dt, self.car_script.events if self.car_script else {},
+                         self.track.height_at(s.x, s.z))
         self.finished = self.tick >= self.limit
         return self.observation
 
-    def toggle_recording(self):
-        if self.recorder:
-            self.recorder.close()
-            self.recorder = None
-        else:
-            base = self.args.output or Path('runs')
-            base.mkdir(parents=True,exist_ok=True)
-            session = Path(tempfile.mkdtemp(prefix='session-',dir=base))
-            input_fields = ACTIONS + CAR_SWITCHES if self.script_dir else ACTIONS
-            self.recorder = Recorder(session,input_fields,OBSERVATIONS)
-            print('Recording directory:',session)
-        self.recording = self.recorder is not None
-        return self.recording
-
     def close(self):
-        if self.recorder:
-            self.toggle_recording()
+        if self.apps is not None:
+            self.apps.close()
+            self.apps = None
+        if self.timing is not None:
+            self.timing.close()
+            self.timing = None
         if self.driver and hasattr(self.driver,'close'):
             self.driver.close()
         self.driver = None
@@ -174,7 +174,6 @@ def start_simulation(args):
     if args.headless or direct_assets or direct_input or args.ui_frames is not None or args.screenshot:
         return Simulation(args)
 
-    from content_library import ContentLibrary
     from launcher import choose_content
 
     def start(car, track, spawn=None, config=None):
@@ -183,6 +182,8 @@ def start_simulation(args):
         options.textures = car.textures
         options.vehicle_config = config if config is not None else car.vehicle_config
         options.spawn = spawn or args.spawn
+        options.car_key, options.car_label = car.key, car.label
+        options.track_key = track.key
         options.track_dir = track.track_dir
         options.window_title = f"Driving Lab — {car.label} · {track.label}"
         return Simulation(options)
@@ -210,7 +211,6 @@ def main():
     parser.add_argument('--heading',type=float,help='initial heading in degrees from +Z towards +X')
     parser.add_argument('--seconds',type=float)
     parser.add_argument('--hz',type=int,default=120)
-    parser.add_argument('--output',type=Path,help='record to a new subdirectory here')
     add_ui_args(parser)
     args=parser.parse_args()
     if args.list_devices:

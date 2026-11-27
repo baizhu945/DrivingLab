@@ -7,7 +7,7 @@ from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from track import base_kn5
+from track import base_kn5, track_models
 
 
 @dataclass(frozen=True)
@@ -67,7 +67,7 @@ def circuit_entry(path):
         return None
     if not (path / "ai/fast_lane.ai").is_file():
         raise ValueError("缺少 ai/fast_lane.ai")
-    base_kn5(path)
+    track_models(path)
     return Circuit(path.name, display_name(path, "ui_track.json"), path)
 
 

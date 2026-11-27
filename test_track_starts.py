@@ -10,6 +10,7 @@ import numpy as np
 
 from kn5 import Reader
 from track import Track, start_locations
+from content_library import circuit_entry
 
 
 def node(name, x, z, heading, children=()):
@@ -65,3 +66,38 @@ class TrackStartsTest(unittest.TestCase):
         self.assertEqual(Track().starts, start_locations(None))
         with self.assertRaisesRegex(ValueError, "pits"):
             Track(spawn="pits")
+
+    def test_manifest_places_secondary_model_mesh_start_and_gate(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "ai").mkdir()
+            line = [(0, 0), (12, 0), (8, 9)]
+            points = b"".join(struct.pack("<4fi", x, 0, z, 0, i) for i, (x, z) in enumerate(line))
+            (root / "ai/fast_lane.ai").write_bytes(
+                struct.pack("<4i", 7, 3, 0, 0) + points + struct.pack("<I", 3) + bytes(216))
+            for name in ("ground.kn5", "timing.KN5"):
+                (root / name).touch()
+            manifest = root / "models.ini"
+            contents = "[MODEL_1]\nFILE=timing.kn5\nPOSITION=10,1,20\nROTATION=90,0,0\n[MODEL_0]\nFILE=ground.kn5"
+            manifest.write_text(contents)
+            self.assertEqual(circuit_entry(root).track_dir, root)
+            def read(path, geometry, **options):
+                poses = {}
+                if path.stem == "timing":
+                    for name, x in (("AC_START_0", 0), ("AC_TIME_0_L", 1), ("AC_TIME_0_R", -1)):
+                        poses[name] = np.eye(4)
+                        poses[name][3, :3] = [x, 0, 3]
+                parts = [(np.array([[0., 0., 3.]]), (), (255, 255, 255))] if geometry else []
+                return parts, poses, dict(static=1, skinned=0, triangles=0)
+            with patch("track.load_kn5", side_effect=read):
+                track = Track(root, geometry=True)
+                np.testing.assert_allclose(track.start, [13, 20, math.pi/2])
+                self.assertEqual(start_locations(root)["grid"], track.start)
+                self.assertEqual([p.name for p in track.model_paths], ["ground.kn5", "timing.KN5"])
+                np.testing.assert_allclose(track.render_mesh[1][0], [[13, 1, 20]])
+                np.testing.assert_allclose(track.gates[0][0], [13, 20])
+                manifest.write_text(contents.replace("10,1,20", "11,1,20"))
+                self.assertAlmostEqual(start_locations(root)["grid"][0], 14)
+            manifest.write_text("[MODEL_0]\nFILE=missing.kn5\n")
+            with self.assertRaises(ValueError):
+                circuit_entry(root)

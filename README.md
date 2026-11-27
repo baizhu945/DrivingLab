@@ -27,7 +27,7 @@
 
 车辆支持单个静态 KN5 或整车目录。整车目录优先使用 `data/lods.ini` 中 `[LOD_0]` 的 `FILE`，缺少该配置文件时查找与目录同名或唯一的 KN5。`texture/` 可放覆盖贴图。整车目录中可读取的质量、轴距和前轴制动分配等参数用于驾驶模型。`vehicle.json` 可覆盖这些值，其余参数使用模拟器默认值。
 
-每条赛道使用独立目录，包含一个可识别的主 KN5 和 v7 格式的 `ai/fast_lane.ai`。可选起点取自赛道本身：`AC_PIT_0` 是维修区，`AC_START_0` 是发车线，`AC_HOTLAP_START_0` 是热圈起点。位置和车头朝向均取自对应节点。命令行可用 `--spawn pits`、`--spawn grid` 或 `--spawn hotlap`。目前每条赛道读取一个主模型。
+每条赛道使用独立目录，包含 KN5 场景和 v7 格式的 `ai/fast_lane.ai`。可选起点取自赛道本身：`AC_PIT_0` 是维修区，`AC_START_0` 是发车线，`AC_HOTLAP_START_0` 是热圈起点。位置和车头朝向均取自对应节点。命令行可用 `--spawn pits`、`--spawn grid` 或 `--spawn hotlap`。若默认布局提供 `models.ini`，程序会合并其中各个 `MODEL_n` 的场景、起点和计时门，包括单独存放在发车区模型里的节点；没有清单时沿用单 KN5 规则。
 
 ## 绑定、调校和车内消息
 
@@ -51,4 +51,32 @@
 ./run --headless --controller examples/line_follower.py --seconds 15
 ```
 
-脚本、CSV 回放、无窗口运行和显式指定模型路径的命令会直接启动。可以继续用 `--mesh` 和 `--track-dir` 指定模型。`--csv` 接受含 `Time`（秒）、`steering_angle_deg`（左正）、`throttle_pct` 和 `brake_pct`（0–100）的文件。可选列 `extra_a`、`extra_c`、`extra_d` 用 0 或 1 表示模组开关状态，适用于需要启动握手的车辆。Python 或外部控制器也能发送这三个字段，并从观测的 `script_events` 读取脚本广播。按 **F3** 或指定 `--output` 可记录会话。详见 `driving-lab --help`。
+脚本、CSV 回放、无窗口运行和显式指定模型路径的命令会直接启动。可以继续用 `--mesh` 和 `--track-dir` 指定模型。`--csv` 接受含 `Time`（秒）、`steering_angle_deg`（左正）、`throttle_pct` 和 `brake_pct`（0–100）的文件。可选列 `extra_a`、`extra_c`、`extra_d` 用 0 或 1 表示模组开关状态，适用于需要启动握手的车辆。Python 或外部控制器也能发送这三个字段，并从观测的 `script_events` 读取脚本广播。第三方遥测录制由外部插件提供。详见 `driving-lab --help`。
+
+## 安装外部 Lua 插件
+
+在赛前启动器的 **插件** 页打开插件目录，把每个插件的完整文件夹放进 `~/.local/share/driving-lab/apps/lua/`，目录结构例如：
+
+```text
+apps/lua/
+└── LapDisplay/
+    ├── manifest.ini
+    ├── LapDisplay.lua
+    └── helpers.lua
+```
+
+点 **刷新** 可查看识别结果和问题提示。每次开始驾驶都会加载已发现的插件；按 **F3** 打开插件面板，有多个窗口时用左右箭头切换。开始、停止和导出均使用插件自己的按钮。收起面板可继续驾驶，插件仍会接收更新。插件文档和输出保存在 `app-data/<插件目录名>/`，可以从启动器打开。支持本车状态、车辆共享事件、本地模块和常用 CSP 窗口控件；不支持的接口会显示诊断。
+
+## 圈速和赛道罚时
+
+依次通过计时门并正向跨过终点后，模拟器记录原始用时、各项罚时、最终用时和有效性。驾驶 HUD 显示当前罚时、上一圈和最佳成绩。赛前的 **圈速记录** 页可按当前车辆和赛道查看记录、逐项罚时和有效圈中的历史最佳。成绩独立保存于用户数据目录的 `laps.sqlite3`。
+
+赛道作者可在 `data/penalties.ini` 声明规则，不需要编写脚本。例如，下列规则对每次离开 AI 线路左右边界的行为罚 3 秒，同一次持续越界只计一次：
+
+```ini
+[驶离赛道]
+trigger = off_track
+seconds = 3
+```
+
+也可使用 `trigger = zone` 并提供 `x`、`z`、`radius`（米）和 `seconds`，按车体参考点进入圆形区域计罚。未提供此文件时，模拟器会加载赛道 `extension/ext_config.ini` 已启用的 Lua 规则。兼容层提供车辆位置、碰撞体、轮胎和完成圈回调，支持读取规则发布的 `currentPenaltySeconds`、`lastRawMs`、`lastAdjustedMs` 与 `lastValid`。原始用时和罚时分别保存，最佳成绩采用有效圈的最终用时。没有定义规则的赛道按原始用时计圈。

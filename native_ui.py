@@ -97,12 +97,23 @@ def run_ui(sim, args):
         calibration = None
         camera_index = CAMERAS.index(args.camera)
         cmd = {}
+        editing = False
         while True:
             start = time.monotonic()
             elapsed = min(0.25, start - previous)
             previous = start
             while s.PollEvent(event):
                 (kind,) = struct.unpack_from("=I", event.raw)
+                panel = view.apps_panel
+                if panel.visible:
+                    win_w, win_h = C.c_int(), C.c_int()
+                    s.GetWindowSize(window, C.byref(win_w), C.byref(win_h))
+                    consumed = panel.event(kind, event.raw, (win_w.value, win_h.value), view.size)
+                    if editing != panel.editing:
+                        editing = panel.editing
+                        (s.StartTextInput if editing else s.StopTextInput)()
+                    if consumed:
+                        continue
                 if kind == 0x100 or (kind == 0x200 and event[12] == bytes([14])):
                     quit_request = True
                 elif kind in (0x605, 0x606, 0x653, 0x654):
@@ -122,8 +133,8 @@ def run_ui(sim, args):
                     elif calibration:
                         if key in (40, 88) and calibration.capture():
                             calibration = None
-                    elif action == "record":
-                        sim.toggle_recording()
+                    elif action == "apps":
+                        view.apps_panel.toggle()
                     elif action == "camera":
                         camera_index += 1
                     elif action == "help":
@@ -138,12 +149,12 @@ def run_ui(sim, args):
                         inputs.action(action)
             s.JoystickUpdate()
             pressed = inputs.update_buttons(
-                suppress=calibration or sim.use_scripted_input or paused
+                suppress=calibration or sim.use_scripted_input or paused or editing
             )
             if not calibration and "camera" in pressed:
                 camera_index += 1
             keys = C.cast(s.GetKeyboardState(None), C.POINTER(C.c_uint8))
-            if not (paused or calibration or quit_request):
+            if not (paused or calibration or quit_request or editing):
                 accumulator += elapsed
                 while accumulator >= sim.dt and not sim.finished:
                     cmd = (
@@ -155,7 +166,7 @@ def run_ui(sim, args):
                     accumulator -= sim.dt
             else:
                 accumulator = 0.0
-            view.render(CAMERAS[camera_index % len(CAMERAS)], cmd, paused, calibration, show_help)
+            view.render(CAMERAS[camera_index % len(CAMERAS)], cmd, paused, calibration, show_help, elapsed)
             frames += 1
             done = (
                 quit_request

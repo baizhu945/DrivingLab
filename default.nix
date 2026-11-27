@@ -10,8 +10,10 @@ let
   };
   modules = [
     "main.py" "vehicle.py" "track.py" "kn5.py" "csp_config.py" "controls.py"
-    "recorder.py" "verify.py" "native_ui.py" "native_view.py" "native_controls.py"
+    "native_ui.py" "native_view.py" "native_controls.py"
     "content_library.py" "launcher.py" "launcher_preview.py" "bindings_ui.py"
+    "app_library.py" "app_runtime.py" "app_host.lua" "app_overlay.py" "session_apps.py"
+    "session_pages.py" "lap_timing.py" "track_rules.py" "track_host.lua"
     "garage_setup.py" "car_script.py" "car_script.lua"
   ];
   examples = [ "examples/line_follower.py" "examples/stdio_driver.py" ];
@@ -26,7 +28,7 @@ in pkgs.stdenvNoCC.mkDerivation {
   nativeBuildInputs = [ pkgs.makeWrapper ];
   installPhase = ''
     mkdir -p "$out/lib/driving-lab" "$out/bin"
-    cp *.py car_script.lua "$out/lib/driving-lab/"
+    cp *.py car_script.lua app_host.lua track_host.lua "$out/lib/driving-lab/"
     cp -r examples "$out/lib/driving-lab/"
     mkdir -p "$out/share/applications"
     cp ${desktop}/share/applications/driving-lab.desktop "$out/share/applications/"
