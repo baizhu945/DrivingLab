@@ -11,6 +11,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from garage_setup import read_ini
+
 
 class GL:
     """Compatibility-profile entrypoints resolved through the active SDL context."""
@@ -207,11 +209,12 @@ class Geometry:
                 order = np.argsort(keys, kind="stable")
                 for part in np.split(order, np.flatnonzero(np.diff(keys[order])) + 1):
                     key = None if large[part[0]] else tuple(tile[part[0]])
-                    blocks.setdefault((texture, alpha_test, key), []).append(
+                    blocks.setdefault((texture, alpha_test, key, False), []).append(
                         indices[part]
                     )
             else:
-                blocks.setdefault((texture, alpha_test, None), []).append(indices)
+                cockpit_glass = len(mesh) > 7 and mesh[7]
+                blocks.setdefault((texture, alpha_test, None, cockpit_glass), []).append(indices)
         self.ids = (C.c_uint * 4)()
         gl.GenBuffers(4, self.ids)
         if not vertices:
@@ -219,11 +222,11 @@ class Geometry:
             return
         self.length = max(max_z - min_z, 0.5)
         all_faces, offset = [], 0
-        for (texture, alpha_test, key), chunks in sorted(
+        for (texture, alpha_test, key, cockpit_glass), chunks in sorted(
             blocks.items(), key=lambda entry: entry[0][:2]
         ):
             length = sum(chunk.size for chunk in chunks)
-            self.groups.append((texture, alpha_test, key, length, offset * 4))
+            self.groups.append((texture, alpha_test, key, cockpit_glass, length, offset * 4))
             all_faces.extend(chunks)
             offset += length
         for target, id_, data in (
@@ -237,7 +240,7 @@ class Geometry:
         gl.BindBuffer(0x8892, 0)
         gl.BindBuffer(0x8893, 0)
 
-    def draw(self, camera=None):
+    def draw(self, camera=None, cockpit=False):
         gl = self.gl
         gl.EnableClientState(0x8074)
         gl.EnableClientState(0x8076)
@@ -250,7 +253,9 @@ class Geometry:
         gl.TexCoordPointer(2, 0x1406, 0, None)
         gl.EnableClientState(0x8078)
         material = None
-        for texture, alpha_test, key, count, offset in self.groups:
+        for texture, alpha_test, key, cockpit_glass, count, offset in self.groups:
+            if cockpit and cockpit_glass:
+                continue
             if camera is not None and key is not None:
                 x, z, sin, cos, aspect = camera
                 dx, dz = 35 * (key[0] + 0.5) - x, 35 * (key[1] + 0.5) - z
@@ -344,6 +349,29 @@ def label(draw, x, y, text, size=14, color=(228, 237, 232), bold=False):
     draw.text((x, y), text, font=face, fill=color, anchor="lt")
 
 
+def cockpit_pose(mesh_path, meshes):
+    """Return a model-local eye in metres and a downward camera pitch in radians."""
+    graphics = read_ini(Path(mesh_path).parent / "data/car.ini").get("GRAPHICS", {}) if mesh_path else {}
+    try:
+        pitch = -math.radians(float(graphics.get("ON_BOARD_PITCH_ANGLE", "0")))
+    except ValueError:
+        pitch = 0.0
+    if not math.isfinite(pitch) or abs(pitch) >= math.pi / 2:
+        pitch = 0.0
+    try:
+        eye = tuple(float(v) for v in graphics.get("DRIVEREYES", "").split(","))
+    except ValueError:
+        eye = ()
+    if len(eye) == 3 and all(math.isfinite(v) for v in eye):
+        return eye, pitch
+    if not meshes:
+        return (0., 1.1, 0.), pitch
+    low = np.min([np.min(m[0], axis=0) for m in meshes], axis=0)
+    high = np.max([np.max(m[0], axis=0) for m in meshes], axis=0)
+    return ((low[0] + high[0]) / 2, low[1] + .8 * (high[1] - low[1]),
+            (low[2] + high[2]) / 2), pitch
+
+
 class View:
     def __init__(self, sdl, window, sim):
         self.sdl, self.window, self.sim = sdl, window, sim
@@ -355,6 +383,8 @@ class View:
             g, track_mesh if self.real_track else ribbon(sim.track), self.textures, True
         )
         car_mesh = getattr(sim, "car_mesh", None)
+        self.has_body = bool(car_mesh)
+        self.cockpit_eye, self.cockpit_pitch = cockpit_pose(sim.args.mesh, car_mesh)
         self.car = Geometry(
             g, car_mesh if car_mesh else heading_marker(), self.textures
         )
@@ -418,16 +448,24 @@ class View:
             )
             view = None
         else:
-            near = 0.13
+            near = 0.03 if camera == "cockpit" else 0.13
             top = near * math.tan(math.radians(30))
             g.Frustum(-top * w / h, top * w / h, -top, top, near, 550)
-            length = self.car.length
-            dist, up, pitch = (
-                (-0.35 * length, 0.4 * length, 0.08)
-                if camera == "nose"
-                else (1.6 * length, 0.75 * length, 0.18)
-            )
-            eye = np.array([x - dist * sn, ground + up, z - dist * cs])
+            if camera == "cockpit":
+                left, up, ahead = self.cockpit_eye
+                pitch = self.cockpit_pitch
+                # Use the same translation and Y rotation as the car mesh.
+                eye = np.array([x + left * cs + ahead * sn,
+                                ground + 0.015 - self.car.min_y + up,
+                                z - left * sn + ahead * cs])
+            else:
+                length = self.car.length
+                dist, up, pitch = (
+                    (-0.35 * length, 0.4 * length, 0.08)
+                    if camera == "nose"
+                    else (1.6 * length, 0.75 * length, 0.18)
+                )
+                eye = np.array([x - dist * sn, ground + up, z - dist * cs])
             forward = np.array(
                 [sn * math.cos(pitch), -math.sin(pitch), cs * math.cos(pitch)]
             )
@@ -487,11 +525,11 @@ class View:
             g.Vertex3f(st.x + dx, ground - 0.35, st.z + dz)
         g.End()
         self.track.draw(view)
-        if camera != "nose":
+        if camera != "nose" and (camera != "cockpit" or self.has_body):
             g.PushMatrix()
             g.Translatef(st.x, ground + 0.015 - self.car.min_y, st.z)
             g.Rotatef(math.degrees(st.heading), 0, 1, 0)
-            self.car.draw()
+            self.car.draw(cockpit=camera == "cockpit")
             g.PopMatrix()
         if camera == "map":
             g.Disable(0x0B71)

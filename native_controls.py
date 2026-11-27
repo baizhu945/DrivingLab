@@ -235,12 +235,12 @@ DEFAULT_KEYS = {
     "throttle": ("W", "Up"), "brake": ("S", "Down", "Space"),
     "enable": ("E",), "forward": ("F",), "neutral": ("N",), "reverse": ("B",),
     "extra_a": ("Y",), "extra_c": ("C",), "extra_d": ("V",),
-    "camera": ("Tab",), "pause": ("P",), "reset": ("R",),
+    "camera": ("F1", "Tab"), "pause": ("P",), "reset": ("R",),
     "record": ("F3",), "help": ("H",),
 }
 EXTRA_ACTIONS = ("extra_a", "extra_c", "extra_d")
 DEFAULT_BUTTONS = {"enable": 0, "neutral": 1, "forward": 3, "reverse": 4}
-DEVICE_ACTIONS = (*DEFAULT_BUTTONS, *EXTRA_ACTIONS)
+DEVICE_ACTIONS = (*DEFAULT_BUTTONS, *EXTRA_ACTIONS, "camera")
 RESERVED_KEYS = {"Escape", "F2"}
 
 
@@ -262,6 +262,8 @@ def update_profile(path, sections):
         fcntl.flock(lock, fcntl.LOCK_EX)
         data = read_profile(path)
         data.update(sections)
+        if "keys" in sections:
+            data["keys_version"] = 2
         with tempfile.TemporaryDirectory(dir=path.parent) as directory:
             tmp = Path(directory) / "controls.json"
             tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -274,7 +276,10 @@ def keyboard_bindings(config):
         raise ValueError("keys 应为动作到按键列表的映射")
     result = {}
     used = set()
+    legacy = config.get("keys_version", 1) == 1
     for role, defaults in DEFAULT_KEYS.items():
+        if role == "camera" and legacy:
+            defaults = ("Tab",)
         keys = overrides.get(role, list(defaults))
         if not isinstance(keys, list) or any(not isinstance(k, str) or not k for k in keys):
             raise ValueError(f"无效的按键列表：{role}")
@@ -283,6 +288,10 @@ def keyboard_bindings(config):
             raise ValueError(f"重复绑定或保留按键：{role}")
         used.update(canonical)
         result[role] = list(keys)
+    # Older editors saved the entire keymap, including the original Tab default.
+    # Keep both that shortcut and any explicit assignment of F1 to another action.
+    if legacy and result["camera"] == ["Tab"] and "f1" not in used:
+        result["camera"].insert(0, "F1")
     return result
 
 
@@ -370,10 +379,12 @@ class Inputs:
                 pressed = role in DEFAULT_BUTTONS and pad and sdl.GameControllerGetButton(pad, DEFAULT_BUTTONS[role])
             if pressed:
                 active.add(role)
+        pressed = active - self.previous_buttons
         if not suppress:
-            for role in sorted(active - self.previous_buttons):
+            for role in sorted(pressed - {"camera"}):
                 self.action(role)
         self.previous_buttons = active
+        return pressed
 
     def command(self, keys, dt, lock):
         sdl = self.devices.sdl

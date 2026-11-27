@@ -48,6 +48,14 @@ def diffuse(raw):
         return None, None
 
 
+def cockpit_glazing(shader, names, blended):
+    """Glass panes with transmissive shaders need a clear view from inside."""
+    if "windscreen" in shader.casefold():
+        return True
+    name = names.casefold()
+    return blended and any(part in name for part in ("glass", "windscreen", "windshield", "window"))
+
+
 def load_kn5(
     filename, geometry=True, textured=False, texture_dir=None, material_overrides=None
 ):
@@ -77,7 +85,7 @@ def load_kn5(
                 r.skip(size)
         for _ in range(r.u32(20000)):
             name, shader = r.string(), r.string()
-            _, alpha = r.read(2)
+            blend_mode, alpha = r.read(2)
             r.read(4)
             coefficients = {}
             for _ in range(r.u32(4096)):
@@ -110,6 +118,7 @@ def load_kn5(
                         coefficients.get("ksAmbient", 0.4),
                         coefficients.get("ksDiffuse", 0.6),
                     ),
+                    shader, blend_mode,
                 )
             )
         textures.clear()
@@ -125,7 +134,7 @@ def load_kn5(
                     raise ValueError("Invalid node matrix")
                 nodes[name] = parent.copy()
             elif kind in (2, 3):
-                _, visible, _ = r.read(3)
+                _, visible, transparent = r.read(3)
                 if kind == 3:
                     for _ in range(r.u32(8192)):
                         r.string()
@@ -168,7 +177,7 @@ def load_kn5(
                     )
                     if not np.isfinite(xyz).all():
                         raise ValueError("Invalid mesh coordinate")
-                    matname, color, image, alpha, lighting = mats[mat_id]
+                    matname, color, image, alpha, lighting, shader, blend_mode = mats[mat_id]
                     label = (matname + " " + name).lower()
                     if not color:
                         color = (176, 176, 174)
@@ -188,14 +197,15 @@ def load_kn5(
                                 break
                     tris = np.ascontiguousarray(indices.reshape(-1, 3), dtype=np.uint32)
                     mesh = (xyz, tris, color)
-                    if textured and image is not None:
-                        uv = np.ascontiguousarray(
-                            np.frombuffer(raw, dtype="<f4").reshape(n, stride // 4)[
-                                :, 6:8
-                            ],
-                            dtype=np.float32,
-                        )
-                        mesh += (uv, image, alpha, lighting)
+                    if textured:
+                        glazing = cockpit_glazing(shader, label, bool(blend_mode or transparent))
+                        uv = None
+                        if image is not None:
+                            uv = np.ascontiguousarray(
+                                np.frombuffer(raw, dtype="<f4").reshape(n, stride // 4)[:, 6:8],
+                                dtype=np.float32,
+                            )
+                        mesh += (uv, image, alpha, lighting, glazing)
                     meshes.append(mesh)
                     info["triangles"] += len(tris)
             else:

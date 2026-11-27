@@ -10,11 +10,17 @@ from native_controls import SDL, Calibration, Devices, Inputs, DEVICE_ACTIONS, l
 
 __all__ = ["add_ui_args", "list_devices", "run_ui"]
 
+CAMERAS = ("chase", "cockpit", "nose", "map")
+SDL_WINDOW_OPENGL = 0x2
+SDL_WINDOW_RESIZABLE = 0x20
+SDL_WINDOW_FULLSCREEN_DESKTOP = 0x1001
+
 
 def add_ui_args(parser):
     ui = parser.add_argument_group("native driving window")
-    ui.add_argument("--size", default="1100x720", metavar="WIDTHxHEIGHT")
-    ui.add_argument("--camera", choices=("chase", "nose", "map"), default="chase")
+    ui.add_argument("--windowed", action="store_true", help="drive in a resizable window instead of fullscreen")
+    ui.add_argument("--size", metavar="WIDTHxHEIGHT", help="set windowed driving dimensions (default 1100x720)")
+    ui.add_argument("--camera", choices=CAMERAS, default="chase")
     ui.add_argument("--fps", default=60, type=int, help="render frame rate cap")
     ui.add_argument(
         "--controls",
@@ -37,7 +43,7 @@ def add_ui_args(parser):
         action="append",
         default=[],
         metavar="ROLE=DEVICE:BUTTON",
-        help="enable, forward, neutral or reverse",
+        help="assign a device button to a drive action or camera",
     )
     ui.add_argument(
         "--ui-frames", type=int, help="exit after rendering this many frames"
@@ -49,7 +55,8 @@ def run_ui(sim, args):
     from native_view import View
 
     try:
-        width, height = map(int, args.size.lower().split("x"))
+        size = "1100x720" if args.size is None else args.size
+        width, height = map(int, size.lower().split("x"))
     except ValueError as error:
         raise ValueError("--size must be WIDTHxHEIGHT") from error
     if not (320 <= width <= 7680 and 240 <= height <= 4320):
@@ -63,13 +70,14 @@ def run_ui(sim, args):
     try:
         for attr, value in ((5, 1), (6, 24), (17, 2), (18, 1)):
             s.GL_SetAttribute(attr, value)
+        mode = SDL_WINDOW_RESIZABLE if args.windowed or args.size is not None else SDL_WINDOW_FULLSCREEN_DESKTOP
         window = s.CreateWindow(
             getattr(args, "window_title", "Driving Lab").encode("utf-8"),
             0x2FFF0000,
             0x2FFF0000,
             width,
             height,
-            0x26,
+            SDL_WINDOW_OPENGL | mode,
         )
         if not window:
             raise RuntimeError("SDL window: " + s.error())
@@ -87,8 +95,7 @@ def run_ui(sim, args):
         previous = time.monotonic()
         paused = show_help = quit_request = False
         calibration = None
-        cameras = ["chase", "nose", "map"]
-        camera = args.camera
+        camera_index = CAMERAS.index(args.camera)
         cmd = {}
         while True:
             start = time.monotonic()
@@ -118,7 +125,7 @@ def run_ui(sim, args):
                     elif action == "record":
                         sim.toggle_recording()
                     elif action == "camera":
-                        camera = cameras[(cameras.index(camera) + 1) % len(cameras)]
+                        camera_index += 1
                     elif action == "help":
                         show_help = not show_help
                     elif action == "pause":
@@ -130,9 +137,11 @@ def run_ui(sim, args):
                     elif action in DEVICE_ACTIONS and not sim.use_scripted_input:
                         inputs.action(action)
             s.JoystickUpdate()
-            inputs.update_buttons(
+            pressed = inputs.update_buttons(
                 suppress=calibration or sim.use_scripted_input or paused
             )
+            if not calibration and "camera" in pressed:
+                camera_index += 1
             keys = C.cast(s.GetKeyboardState(None), C.POINTER(C.c_uint8))
             if not (paused or calibration or quit_request):
                 accumulator += elapsed
@@ -146,7 +155,7 @@ def run_ui(sim, args):
                     accumulator -= sim.dt
             else:
                 accumulator = 0.0
-            view.render(camera, cmd, paused, calibration, show_help)
+            view.render(CAMERAS[camera_index % len(CAMERAS)], cmd, paused, calibration, show_help)
             frames += 1
             done = (
                 quit_request

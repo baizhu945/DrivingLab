@@ -21,6 +21,15 @@ class KeyBindingsTest(unittest.TestCase):
         self.devices = Devices(self.sdl)
         self.addCleanup(self.devices.close)
 
+    def test_camera_default_and_existing_profiles(self):
+        self.assertEqual(Inputs(self.devices, self.args).key_actions[58], "camera")
+        self.assertEqual(keyboard_bindings({"keys": {"camera": ["Tab"]}})["camera"], ["F1", "Tab"])
+        self.assertEqual(keyboard_bindings({"keys": {"help": ["F1"]}})["camera"], ["Tab"])
+        for chosen in (["K"], []):
+            self.assertEqual(keyboard_bindings({"keys": {"camera": chosen}})["camera"], chosen)
+        update_profile(self.path, {"keys": {"camera": ["Tab"]}})
+        self.assertEqual(keyboard_bindings(read_profile(self.path))["camera"], ["Tab"])
+
     def test_rebind_clear_conflict_and_runtime(self):
         keys = keyboard_bindings({})
         bind_key(keys, "left", "J")
@@ -54,11 +63,11 @@ class KeyBindingsTest(unittest.TestCase):
         attach = self.sdl.lib.SDL_JoystickAttachVirtual
         attach.argtypes = [C.c_int] * 4
         attach.restype = C.c_int
-        index = attach(2, 1, 1, 0)
+        index = attach(2, 1, 2, 0)
         self.assertGreaterEqual(index, 0)
         self.devices.refresh()
         wheel = self.devices.lookup(str(index))
-        self.args.button = [f"extra_d={wheel.token}:0"]
+        self.args.button = [f"extra_d={wheel.token}:0", f"camera={wheel.token}:1"]
         controls = Inputs(self.devices, self.args)
         set_button = self.sdl.lib.SDL_JoystickSetVirtualButton
         set_button.argtypes = [C.c_void_p, C.c_int, C.c_uint8]
@@ -67,6 +76,10 @@ class KeyBindingsTest(unittest.TestCase):
             self.sdl.PumpEvents()
             controls.update_buttons()
             self.assertEqual(controls.command([0] * 512, .01, 300)["extra_d"], expected)
+        self.assertEqual(set_button(wheel.joystick, 1, 1), 0)
+        self.sdl.PumpEvents()
+        self.assertIn("camera", controls.update_buttons(suppress=True))
+        self.assertNotIn("camera", controls.update_buttons())
 
 
 if __name__ == "__main__":

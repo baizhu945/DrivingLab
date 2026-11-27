@@ -15,7 +15,7 @@ LABELS = {
     "left": "左转", "right": "右转", "throttle": "油门", "brake": "制动",
     "enable": "驱动使能", "forward": "前进挡", "neutral": "空挡", "reverse": "倒挡",
     "extra_a": "模组开关 A", "extra_c": "模组开关 C", "extra_d": "模组开关 D",
-    "camera": "切换视角", "pause": "暂停 / 继续", "reset": "重置车辆",
+    "camera": "切换驾驶视角", "pause": "暂停 / 继续", "reset": "重置车辆",
     "record": "开始 / 停止记录", "help": "驾驶帮助",
 }
 PAD_NAMES = {"enable": "A", "neutral": "B", "forward": "Y", "reverse": "Back"}
