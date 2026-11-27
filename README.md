@@ -1,29 +1,45 @@
 # Driving Lab
 
-一个在 Linux 上运行的固定步长驾驶模拟器。默认提供四轮车辆模型和椭圆跑道，支持键盘、SDL 手柄、方向盘与独立踏板，也可用 Python 脚本或 CSV 输入方向、油门和制动。
+Driving Lab 是适用于 Windows 和 Linux 的固定步长驾驶模拟器。可以用键盘、SDL 手柄、方向盘和独立踏板驾驶，也可以用 Python 或 CSV 重放输入。首次启动可直接试驾内置车辆和椭圆跑道。
 
-## 开始驾驶
+## 安装与启动
 
-安装 Nix 包后，在应用菜单打开 **Driving Lab**。从源码启动可运行 `./run`。
+**Windows 10 / 11（x64）**　在本仓库的 **Releases → Latest** 下载名称以 `-windows-x64-setup.exe` 结尾的安装包并双击。安装完成后，从开始菜单搜索 **Driving Lab**，或双击桌面上的 **DL** 图标。安装包自带 Python、图形界面和运行库，默认安装在 `%LOCALAPPDATA%\Programs\Driving Lab`。要卸载程序，可在 Windows 的「设置 → 应用」中选择 Driving Lab。
 
-1. 首次启动会显示车辆与赛道选择窗口。直接点 **开始驾驶** 即可试驾内置示例。
-2. 要添加模型，点 **车辆** 或 **赛道** 旁的 **打开文件夹**，把解压后的内容放入对应目录。也可以放入指向已有模型文件或目录的符号链接。
-3. 回到 **驾驶** 页刷新列表。选择车辆和赛道即可预览模组图片；缺少图片时会尝试绘制车辆静态网格或赛道 AI 路线。选择起始位置，再点 **开始驾驶**。下次打开会记住上次成功加载的组合。
+**NixOS / Home Manager**　安装本仓库 `default.nix` 提供的包后，在应用菜单搜索 **Driving Lab**，点击 **DL** 图标。使用传统 Home Manager 配置时，若源码目录与配置文件并列，可将 `(pkgs.callPackage ./DrivingLab {})` 加入 `home.packages`，再运行 `home-manager switch`。从源码目录运行 `./run` 也能打开同一个启动器。
 
-默认的模型目录如下。设置了 `XDG_DATA_HOME` 时，`driving-lab/` 位于该数据目录下。更新程序会沿用同一个模型库。
+## 安装车辆、赛道和 Lua 插件
+
+最方便的做法是在启动器中打开目标文件夹。车辆和赛道各有一个 **打开文件夹** 按钮，插件入口在 **插件** 页。把压缩包解压，按下表放置内容，再点 **刷新**。选择车辆、赛道和起始位置，点击 **开始驾驶**。下次启动会记住上次成功加载的组合。
+
+| 内容 | Windows | Linux（默认） |
+|---|---|---|
+| 车辆 | `%LOCALAPPDATA%\Driving Lab\cars\` | `~/.local/share/driving-lab/cars/` |
+| 赛道 | `%LOCALAPPDATA%\Driving Lab\tracks\` | `~/.local/share/driving-lab/tracks/` |
+| Lua 插件 | `%LOCALAPPDATA%\Driving Lab\apps\lua\` | `~/.local/share/driving-lab/apps/lua/` |
+
+Windows 可以把表里的路径粘贴到文件资源管理器地址栏。Linux 若设置了 `XDG_DATA_HOME`，数据根目录为 `$XDG_DATA_HOME/driving-lab/`。程序与用户数据分开存放，更新程序后可以继续使用已有模组。
+
+以下示例从**数据根目录**开始。整车、赛道、插件各占一个子目录，保留模组原有的文件名和内部结构。
 
 ```text
-~/.local/share/driving-lab/
-├── cars/
-│   ├── coupe.kn5
-│   └── roadster/
-│       ├── roadster.kn5
-│       └── vehicle.json      （可选，Driving Lab 车辆参数）
-└── tracks/
-    └── club_circuit/
-        ├── club_circuit.kn5
-        └── ai/fast_lane.ai
+cars/
+└── roadster/
+    ├── roadster.kn5
+    ├── data/
+    └── sfx/
+tracks/
+└── club_circuit/
+    ├── club_circuit.kn5
+    └── ai/fast_lane.ai
+apps/
+└── lua/
+    └── LapDisplay/
+        ├── manifest.ini
+        └── LapDisplay.lua
 ```
+
+常见的 AC 模组压缩包带有 `content/cars/`、`content/tracks/` 或 `apps/lua/` 前缀。复制这些目录**里面的模组文件夹**，例如将 `content/cars/roadster/` 复制为 `cars/roadster/`。单个车辆 KN5 也可以直接放在 `cars/` 中。
 
 车辆支持单个静态 KN5 或整车目录。整车目录优先使用 `data/lods.ini` 中 `[LOD_0]` 的 `FILE`，缺少该配置文件时查找与目录同名或唯一的 KN5。`texture/` 可放覆盖贴图。整车目录中可读取的质量、轴距和前轴制动分配等参数用于驾驶模型。`vehicle.json` 可覆盖这些值，其余参数使用模拟器默认值。
 
@@ -41,7 +57,7 @@
 
 安装车辆时保留模组的 `sfx/` 目录和其中的 `.bank`、`GUIDs.txt`。开始驾驶即可从系统默认音频设备听到这辆车的声音。若使用原版车辆的公共事件映射，程序也会尝试读取已安装游戏的 `content/sfx/GUIDs.txt`。
 
-座舱和车外视角会选择模组对应的声音事件。声层随转速、油门、驱动轮速度和轮胎滑移变化，换挡及受支持的 CSP `ui.MediaPlayer` 提示音也使用本车资源。独立的 Linux 混音器支持常见的 AC 声音库结构、循环与参数曲线；复杂的 FMOD 效果链及空间混响仍有差异。单独的 KN5 没有音轨。
+座舱和车外视角会选择模组对应的声音事件。声层随转速、油门、驱动轮速度和轮胎滑移变化，换挡及受支持的 CSP `ui.MediaPlayer` 提示音也使用本车资源。原生混音器支持常见的 AC 声音库结构、循环与参数曲线；复杂的 FMOD 效果链及空间混响仍有差异。单独的 KN5 没有音轨。
 
 在驾驶页用 **车辆音量** 调整并保存音量，设为 **0%** 即静音。直接启动驾驶窗口时可用 `--volume 0` 到 `--volume 100`。无窗口模拟不打开音频设备。
 
@@ -81,7 +97,7 @@
 
 驾驶页会显示当前的挂挡、制动、油门和模组启动键。使用 Driving Lab 自带绑定时，**W / S** 加速和制动，**A / D** 转向，**F** 选择前进挡。使用外设时可以运行 `driving-lab --list-devices` 查看设备，在驾驶窗口按 **F2** 校准轴。
 
-要跟随本机神力科莎的键位，可把当前生效的 `Documents/Assetto Corsa/cfg/controls.ini` 链接为 `~/.local/share/driving-lab/ac-controls.ini`。程序在开始驾驶时读取它，支持方向、踏板、顺序升降挡、Extra 开关、视角和带修饰键的快捷键。X360 模式下还会读取标准手柄按钮。按键绑定页可改动个别键，点 **恢复默认 → 保存** 会重新使用链接配置。链接模式下，**Esc** 暂停，再按 **Esc** 继续，暂停时按 **Enter** 结束会话。
+Windows 会查找当前用户文档目录中的 `Assetto Corsa/cfg/controls.ini`。Linux 可将该文件链接为数据根目录的 `ac-controls.ini`。程序在开始驾驶时读取它，支持方向、踏板、顺序升降挡、Extra 开关、视角和带修饰键的快捷键。X360 模式下还会读取标准手柄按钮。按键绑定页可改动个别键，点 **恢复默认 → 保存** 会重新使用链接配置。链接模式下，**Esc** 暂停，再按 **Esc** 继续，暂停时按 **Enter** 结束会话。
 
 对于要求 R2D 的赛车，从空挡按一次升挡，按住制动并点按模组要求的启动开关；等模组就绪后松开制动再加油。驾驶页会列出对应按键。
 
@@ -97,7 +113,7 @@
 
 ## 安装外部 Lua 插件
 
-在赛前启动器的 **插件** 页打开插件目录，把每个插件的完整文件夹放进 `~/.local/share/driving-lab/apps/lua/`，目录结构例如：
+在赛前启动器的 **插件** 页打开插件目录，把每个插件的完整文件夹放进数据根目录的 `apps/lua/`，目录结构例如：
 
 ```text
 apps/lua/
@@ -122,3 +138,28 @@ seconds = 3
 ```
 
 也可使用 `trigger = zone` 并提供 `x`、`z`、`radius`（米）和 `seconds`，按车体参考点进入圆形区域计罚。未提供此文件时，模拟器会加载赛道 `extension/ext_config.ini` 已启用的 Lua 规则。兼容层提供车辆位置、碰撞体、轮胎和完成圈回调，支持读取规则发布的 `currentPenaltySeconds`、`lastRawMs`、`lastAdjustedMs` 与 `lastValid`。原始用时和罚时分别保存，最佳成绩采用有效圈的最终用时。没有定义规则的赛道按原始用时计圈。
+
+
+## 源码目录与测试
+
+| 位置 | 内容 |
+|---|---|
+| `src/driving_lab/` | 程序入口、模拟会话及平台适配 |
+| `src/driving_lab/physics/`、`tracks/` | 车辆、轮胎、路面、碰撞与计时 |
+| `src/driving_lab/content/`、`plugins/` | 模组解析与 Lua 运行环境 |
+| `src/driving_lab/ui/`、`graphics/`、`inputs/`、`audio/` | 启动器、画面、外设与声音 |
+| `src/driving_lab/assets/` | 启动器和安装程序使用的 DL 图标 |
+| `test/`、`examples/` | 自动化测试与驾驶输入示例 |
+| `packaging/windows/` | Windows 启动程序、运行库打包与安装器构建脚本 |
+
+在源码根目录运行测试：
+
+```sh
+nix-shell --run '"$DRIVING_LAB_PYTHON" -m unittest discover -s test'
+```
+
+用 Nix 构建 Windows x64 安装包：
+
+```sh
+nix-shell packaging/windows/shell.nix --run 'python3 packaging/windows/build.py --output DrivingLab-0.2.0-windows-x64-setup.exe'
+```

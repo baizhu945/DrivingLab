@@ -3,7 +3,8 @@ set -euo pipefail
 # Preserve the caller's cwd for relative asset/input/output arguments.
 here=$(cd -- "$(dirname -- "$0")" && pwd -P)
 if [[ ${DRIVING_LAB_SHELL:-} == 1 ]]; then
-  exec "$DRIVING_LAB_PYTHON" "$here/main.py" "$@"
+  export PYTHONPATH="$here/src${PYTHONPATH:+:$PYTHONPATH}"
+  exec "$DRIVING_LAB_PYTHON" -P -m driving_lab "$@"
 fi
 printf -v args '%q ' "$here/run" "$@"
 exec nix-shell "$here/shell.nix" --run "exec $args"

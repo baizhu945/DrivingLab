@@ -1,0 +1,31 @@
+Driving Lab Windows runtime notices
+
+CPython 3.13.17 is distributed under the PSF license and its included
+third-party notices (runtime/LICENSE.txt). Its standard Windows distribution
+includes SQLite, OpenSSL and the redistributable Visual C++ runtime.
+Tcl/Tk 8.6.15 notices are in licenses/Tcl-LICENSE.txt and
+runtime/tcl/tk8.6/license.terms. SDL2 2.32.10 uses the zlib license;
+see licenses/SDL-LICENSE.txt and runtime/README-SDL.txt.
+NumPy, Pillow and Lupa include their licenses and bundled component
+notices under runtime/Lib/site-packages/*dist-info/licenses/.
+
+The release includes two separate, replaceable audio tools in runtime/bin.
+Driving Lab communicates with them via pipes.
+
+* FFmpeg 9.0.2 is built from an unmodified release with the LGPL 2.1+
+  configuration in dependencies-ffmpeg.nix. The audio decoder is dynamically
+  linked to avcodec, avformat, avfilter, avutil and swresample. See FFmpeg.txt.
+* vgmstream r2168 and its bundled DLLs come from the upstream x64 release.
+  See runtime/bin/COPYING, runtime/bin/README.md and the individual license
+  files in this directory. The tagged upstream tree contains its build
+  scripts, FFmpeg options in ext_libs/extra/ffmpeg_options.txt, the
+  library headers, and the companion celt-0110/ecintrin.h.
+
+The matching *-codec-sources.zip on the same Driving Lab release page
+contains the codec sources, the FFmpeg cross-build recipe and the exact
+upstream URLs and SHA-256 hashes. The same archive can be reconstructed
+using the repository's packaging/windows/dependencies.py --source-archive.
+For FFmpeg from a Linux machine with Nix and <nixpkgs> available, run
+nix-build --no-out-link dependencies-ffmpeg.nix. Third-party licenses
+and the recipients' rights to modify or replace these libraries apply
+independently of the application.
