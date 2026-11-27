@@ -621,6 +621,8 @@ class View:
             label(d, 14, 87, str(timing.error or timing.rules.issues[0])[:45], 11, color=(255,180,96))
         elif timing.rules.incidents:
             label(d, 14, 87, timing.rules.incidents[-1]["reason"][:46], 11, color=(255,194,110))
+        elif getattr(self, "audio_notice", ""):
+            label(d, 14, 87, self.audio_notice[:35], 11, color=(240,184,114))
         self.panel(title, 12, 10)
         if camera != "map" and len(self.center) and w > 560:
             im = self.map_image.copy()

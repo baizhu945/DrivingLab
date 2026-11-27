@@ -57,3 +57,12 @@
 !/test_road_surface.py
 !/driveline.py
 !/test_driveline.py
+!/driving_audio.py
+!/bank_audio.py
+!/car_mixer.py
+!/car_media.py
+!/media_host.lua
+!/test_driving_audio.py
+!/test_car_media.py
+!/test_car_mixer.py
+!/test_bank_audio.py

@@ -16,6 +16,7 @@ let
     "app_library.py" "app_runtime.py" "app_host.lua" "app_overlay.py" "session_apps.py"
     "session_pages.py" "lap_timing.py" "track_rules.py" "track_host.lua"
     "garage_setup.py" "car_script.py" "car_script.lua"
+    "driving_audio.py" "bank_audio.py" "car_mixer.py" "car_media.py" "media_host.lua"
   ];
   examples = [ "examples/line_follower.py" "examples/stdio_driver.py" ];
 in pkgs.stdenvNoCC.mkDerivation {
@@ -29,7 +30,7 @@ in pkgs.stdenvNoCC.mkDerivation {
   nativeBuildInputs = [ pkgs.makeWrapper ];
   installPhase = ''
     mkdir -p "$out/lib/driving-lab" "$out/bin"
-    cp *.py car_script.lua app_host.lua track_host.lua "$out/lib/driving-lab/"
+    cp *.py car_script.lua app_host.lua track_host.lua media_host.lua "$out/lib/driving-lab/"
     cp -r examples "$out/lib/driving-lab/"
     mkdir -p "$out/share/applications"
     cp ${desktop}/share/applications/driving-lab.desktop "$out/share/applications/"
@@ -37,7 +38,7 @@ in pkgs.stdenvNoCC.mkDerivation {
       --add-flags "$out/lib/driving-lab/main.py" \
       --set DRIVING_LAB_SDL2 "${runtime.DRIVING_LAB_SDL2}" \
       --set DRIVING_LAB_GL "${runtime.DRIVING_LAB_GL}" \
-      --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.xdg-utils pkgs.fontconfig ]}" \
+      --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.xdg-utils pkgs.fontconfig pkgs.vgmstream pkgs.ffmpeg-headless ]}" \
       --prefix LD_LIBRARY_PATH : "${runtime.LD_LIBRARY_PATH}"
   '';
   meta.mainProgram = "driving-lab";

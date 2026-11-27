@@ -206,7 +206,9 @@ def start_simulation(args):
         options.window_title = f"Driving Lab — {car.label} · {track.label}"
         return Simulation(options)
 
-    preferred = {"spawn": args.spawn} if args.spawn in ("grid", "pits", "hotlap") else None
+    preferred = {"spawn": args.spawn} if args.spawn in ("grid", "pits", "hotlap") else {}
+    if args.volume is not None:
+        preferred["volume"] = args.volume
     return choose_content(ContentLibrary(), start, preferred, session_start=start, controls_path=args.controls)
 
 

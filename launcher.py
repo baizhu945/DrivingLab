@@ -30,6 +30,13 @@ def read_selection(path):
     return data if isinstance(data, dict) else {}
 
 
+def selection_volume(settings):
+    try:
+        return min(100, max(0, int(settings.get("volume", 70))))
+    except (TypeError, ValueError, OverflowError):
+        return 70
+
+
 def write_selection(path, selection):
     try:
         with tempfile.TemporaryDirectory(dir=path.parent) as staging:
@@ -219,6 +226,8 @@ def choose_content(library, start, preferred=None, *, session_start=None, contro
     initial = read_selection(prefs_path)
     if preferred:
         initial.update(preferred)
+    saved_volume = selection_volume(initial)
+    volume = tk.DoubleVar(value=saved_volume)
     last_spawn = initial.get("spawn", "grid")
     result = None
 
@@ -252,6 +261,11 @@ def choose_content(library, start, preferred=None, *, session_start=None, contro
     ttk.Label(options, text="起始位置").pack(side="left", padx=(0, 10))
     spawn = ttk.Combobox(options, state="readonly", width=24)
     spawn.pack(side="left")
+    ttk.Label(options, text="车辆音量").pack(side="left", padx=(18, 6))
+    volume_label = ttk.Label(options, text=f"{saved_volume}%", width=5)
+    ttk.Scale(options, from_=0, to=100, length=108, variable=volume,
+              command=lambda v: volume_label.configure(text=f"{round(float(v))}%")).pack(side="left")
+    volume_label.pack(side="left", padx=(4, 0))
     ttk.Label(session, textvariable=driving_hint, justify="left", wraplength=680).grid(
         row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
     available_spawns = []
@@ -382,7 +396,10 @@ def choose_content(library, start, preferred=None, *, session_start=None, contro
             return
         finally:
             window.configure(cursor="")
-        write_selection(prefs_path, dict(current_keys(), spawn=where))
+        level = round(volume.get())
+        if hasattr(result, "args"):
+            result.args.volume = level
+        write_selection(prefs_path, dict(current_keys(), spawn=where, volume=level))
         window.destroy()
 
     def refresh_current(event=None):

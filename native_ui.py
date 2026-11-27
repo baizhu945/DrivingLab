@@ -22,6 +22,8 @@ def add_ui_args(parser):
     ui.add_argument("--size", metavar="WIDTHxHEIGHT", help="set windowed driving dimensions (default 1100x720)")
     ui.add_argument("--camera", choices=CAMERAS, default="chase")
     ui.add_argument("--fps", default=60, type=int, help="render frame rate cap")
+    ui.add_argument("--volume", type=int, choices=range(101), metavar="0..100",
+                    help="car audio volume in percent (0 mutes)")
     ui.add_argument(
         "--controls",
         default=str(
@@ -53,6 +55,8 @@ def add_ui_args(parser):
 
 def run_ui(sim, args):
     from native_view import View
+    from driving_audio import DrivingAudio
+    from launcher import read_selection, selection_volume
 
     try:
         size = "1100x720" if args.size is None else args.size
@@ -66,7 +70,7 @@ def run_ui(sim, args):
     if os.environ.get("DRIVING_LAB_GL"):
         os.environ.setdefault("SDL_OPENGL_LIBRARY", os.environ["DRIVING_LAB_GL"])
     s = SDL(True)
-    window = context = devices = view = None
+    window = context = devices = view = audio = None
     try:
         for attr, value in ((5, 1), (6, 24), (17, 2), (18, 1)):
             s.GL_SetAttribute(attr, value)
@@ -90,6 +94,8 @@ def run_ui(sim, args):
         if sim.driveline:
             inputs.max_forward_gears = len(sim.driveline.ratios)
         view = View(s, window, sim)
+        volume = args.volume if args.volume is not None else selection_volume(read_selection(sim.root / "selection.json"))
+        audio = DrivingAudio(sim, s, volume, args.camera)
         view.ac_pause_menu = bool(inputs.defaults)
         view.key_labels = {role: " / ".join(keys) or "—" for role, keys in inputs.key_names.items()}
         event = C.create_string_buffer(64)
@@ -151,6 +157,7 @@ def run_ui(sim, args):
                         paused = not paused
                     elif action == "reset":
                         sim.reset()
+                        audio.reset(sim, CAMERAS[camera_index % len(CAMERAS)])
                         inputs.reset()
                         accumulator = 0
                     elif action in DEVICE_ACTIONS and not sim.use_scripted_input:
@@ -163,6 +170,8 @@ def run_ui(sim, args):
                 camera_index += 1
             if not calibration and not editing and "pause" in pressed:
                 paused = not paused
+            camera = CAMERAS[camera_index % len(CAMERAS)]
+            audio.presentation(camera, bool(paused or calibration or editing or quit_request))
             keys = C.cast(s.GetKeyboardState(None), C.POINTER(C.c_uint8))
             if not (paused or calibration or quit_request or editing):
                 accumulator += elapsed
@@ -173,10 +182,12 @@ def run_ui(sim, args):
                         else inputs.command(keys, sim.dt, sim.steer_lock_deg)
                     )
                     sim.step(cmd)
+                    audio.tick(sim, cmd, camera)
                     accumulator -= sim.dt
             else:
                 accumulator = 0.0
-            view.render(CAMERAS[camera_index % len(CAMERAS)], cmd, paused, calibration, show_help, elapsed)
+            view.audio_notice = audio.notice
+            view.render(camera, cmd, paused, calibration, show_help, elapsed)
             frames += 1
             done = (
                 quit_request
@@ -190,6 +201,8 @@ def run_ui(sim, args):
                 return
             time.sleep(max(0.0, 1 / args.fps - (time.monotonic() - start)))
     finally:
+        if audio:
+            audio.close()
         if view:
             view.close()
         if devices:
