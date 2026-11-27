@@ -20,6 +20,7 @@
 !/native_view.py
 !/test_native_controls.py
 !/test_vehicle.py
+!/test_view_orientation.py
 !/test_content_library.py
 !/examples/
 /examples/*

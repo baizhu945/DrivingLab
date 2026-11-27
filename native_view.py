@@ -363,7 +363,7 @@ class View:
 
     def map_point(self, x, z):
         return (
-            93 + (x - self.map_mid[0]) * self.map_scale,
+            93 - (x - self.map_mid[0]) * self.map_scale,
             66 - (z - self.map_mid[1]) * self.map_scale,
         )
 
@@ -388,8 +388,9 @@ class View:
             half = max(8, (high[1] - low[1]) * 0.57, (high[0] - low[0]) * h / w * 0.57)
             self.map_units_per_pixel = 2 * half / h
             g.Ortho(-half * w / h, half * w / h, -half, half, -1000, 1000)
+            # With world +Z at the top, screen right points toward world -X.
             matrix = np.array(
-                [[1, 0, 0, -cx], [0, 0, 1, -cz], [0, 1, 0, -ground], [0, 0, 0, 1]],
+                [[-1, 0, 0, cx], [0, 0, 1, -cz], [0, 1, 0, -ground], [0, 0, 0, 1]],
                 np.float32,
             )
             view = None
@@ -407,8 +408,9 @@ class View:
             forward = np.array(
                 [sn * math.cos(pitch), -math.sin(pitch), cs * math.cos(pitch)]
             )
-            right = np.array([cs, 0, -sn])
-            upvec = np.cross(forward, right)
+            # AC local +X points left and +Z forward; OpenGL eye +X points right.
+            right = np.array([-cs, 0, sn])
+            upvec = np.cross(right, forward)
             matrix = np.eye(4, dtype=np.float32)
             matrix[:3, :3] = [right, upvec, -forward]
             matrix[:3, 3] = -matrix[:3, :3] @ eye
@@ -527,16 +529,10 @@ class View:
                 outline=(255, 254, 235),
                 width=1,
             )
-            d.line(
-                (
-                    px,
-                    py,
-                    px + 10 * math.sin(st.heading),
-                    py - 10 * math.cos(st.heading),
-                ),
-                fill=(255, 255, 255),
-                width=2,
-            )
+            arrow_length = 10 / self.map_scale
+            tip = self.map_point(st.x + arrow_length * math.sin(st.heading),
+                                 st.z + arrow_length * math.cos(st.heading))
+            d.line([(px, py), tip], fill=(255, 255, 255), width=2)
             self.panel(im, w - 204, 16)
         hud = Image.new("RGBA", (min(550, w - 12), 102), (16, 24, 29, 232))
         d = ImageDraw.Draw(hud)
