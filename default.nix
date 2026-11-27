@@ -1,9 +1,17 @@
 { pkgs ? import <nixpkgs> {} }:
 let
   runtime = import ./shell.nix { inherit pkgs; };
+  desktop = pkgs.makeDesktopItem {
+    name = "driving-lab";
+    desktopName = "Driving Lab";
+    exec = "driving-lab";
+    icon = "applications-games";
+    categories = [ "Game" "Simulation" ];
+  };
   modules = [
     "main.py" "vehicle.py" "track.py" "kn5.py" "csp_config.py" "controls.py"
     "recorder.py" "verify.py" "native_ui.py" "native_view.py" "native_controls.py"
+    "content_library.py" "launcher.py"
   ];
   examples = [ "examples/line_follower.py" "examples/stdio_driver.py" ];
 in pkgs.stdenvNoCC.mkDerivation {
@@ -19,10 +27,13 @@ in pkgs.stdenvNoCC.mkDerivation {
     mkdir -p "$out/lib/driving-lab" "$out/bin"
     cp *.py "$out/lib/driving-lab/"
     cp -r examples "$out/lib/driving-lab/"
+    mkdir -p "$out/share/applications"
+    cp ${desktop}/share/applications/driving-lab.desktop "$out/share/applications/"
     makeWrapper "${runtime.DRIVING_LAB_PYTHON}" "$out/bin/driving-lab" \
       --add-flags "$out/lib/driving-lab/main.py" \
       --set DRIVING_LAB_SDL2 "${runtime.DRIVING_LAB_SDL2}" \
       --set DRIVING_LAB_GL "${runtime.DRIVING_LAB_GL}" \
+      --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.xdg-utils ]}" \
       --prefix LD_LIBRARY_PATH : "${runtime.LD_LIBRARY_PATH}"
   '';
   meta.mainProgram = "driving-lab";

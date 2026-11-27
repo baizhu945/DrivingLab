@@ -29,6 +29,8 @@ class Simulation:
         self.car_mesh = []
         if args.mesh and not args.headless:
             self.car_mesh = load_kn5(args.mesh, textured=True, texture_dir=args.textures)[0]
+            if not self.car_mesh:
+                raise ValueError(f"车辆模型中没有可绘制的静态网格：{args.mesh.name}")
         self.vehicle = Vehicle(config=args.vehicle_config, dt=self.dt)
         self.steer_lock_deg = self.vehicle.steer_lock
         self.csv = CSVDriver(args.csv) if args.csv else None
@@ -125,6 +127,27 @@ class Simulation:
         self.driver = None
 
 
+def start_simulation(args):
+    direct_input = args.csv or args.controller or args.external
+    direct_assets = args.mesh or args.track_dir or args.textures or args.vehicle_config
+    if args.headless or direct_assets or direct_input or args.ui_frames is not None or args.screenshot:
+        return Simulation(args)
+
+    from content_library import ContentLibrary
+    from launcher import choose_content
+
+    def start(car, track):
+        options = argparse.Namespace(**vars(args))
+        options.mesh = car.mesh
+        options.textures = car.textures
+        options.vehicle_config = car.vehicle_config
+        options.track_dir = track.track_dir
+        options.window_title = f"Driving Lab — {car.label} · {track.label}"
+        return Simulation(options)
+
+    return choose_content(ContentLibrary(), start)
+
+
 def main():
     from native_ui import add_ui_args, list_devices, run_ui
 
@@ -155,13 +178,15 @@ def main():
         parser.error('Heading must be finite')
     if args.headless and not (args.csv or ((args.controller or args.external) and args.seconds)):
         parser.error('Specify --csv or a controller with --seconds for a headless run')
-    sim=Simulation(args)
+    sim = start_simulation(args)
+    if sim is None:
+        return
     try:
         if args.headless:
             while not sim.finished:
                 sim.step(sim.control_at_time())
         else:
-            run_ui(sim,args)
+            run_ui(sim, sim.args)
     finally:
         sim.close()
         sim.vehicle.close()

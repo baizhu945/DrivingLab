@@ -6,6 +6,8 @@
 !/default.nix
 !/shell.nix
 !/main.py
+!/content_library.py
+!/launcher.py
 !/vehicle.py
 !/track.py
 !/kn5.py
@@ -18,6 +20,7 @@
 !/native_view.py
 !/test_native_controls.py
 !/test_vehicle.py
+!/test_content_library.py
 !/examples/
 /examples/*
 !/examples/line_follower.py

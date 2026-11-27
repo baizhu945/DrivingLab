@@ -64,7 +64,7 @@ def run_ui(sim, args):
         for attr, value in ((5, 1), (6, 24), (17, 2), (18, 1)):
             s.GL_SetAttribute(attr, value)
         window = s.CreateWindow(
-            b"driving-lab",
+            getattr(args, "window_title", "Driving Lab").encode("utf-8"),
             0x2FFF0000,
             0x2FFF0000,
             width,

@@ -1,7 +1,7 @@
 { pkgs ? import <nixpkgs> {} }:
-let python = pkgs.python3.withPackages (p: [ p.numpy p.pillow ]);
+let python = pkgs.python3.withPackages (p: [ p.numpy p.pillow p.tkinter ]);
 in pkgs.mkShell {
-  packages = [ python pkgs.SDL2 pkgs.libGL ];
+  packages = [ python pkgs.SDL2 pkgs.libGL pkgs.xdg-utils ];
   DRIVING_LAB_SHELL = "1";
   DRIVING_LAB_PYTHON = "${python}/bin/python3";
   DRIVING_LAB_SDL2 = "${pkgs.SDL2}/lib/libSDL2-2.0.so.0";

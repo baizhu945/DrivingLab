@@ -10,6 +10,34 @@ from kn5 import load_kn5
 from csp_config import replacements
 
 
+def base_kn5(directory, preferred=None):
+    """Find a named base model, or the only model if no name was specified."""
+    directory = Path(directory).resolve()
+    candidates = [
+        path for path in directory.iterdir()
+        if path.suffix.lower() == ".kn5" and not path.name.startswith(".") and path.is_file()
+    ]
+    target = preferred if preferred is not None else directory.name + ".kn5"
+    for path in candidates:
+        if path.name == target:
+            return path
+    matches = [path for path in candidates if path.name.casefold() == target.casefold()]
+    if len(matches) == 1:
+        return matches[0]
+    if preferred is not None:
+        raise ValueError(f"找不到唯一的主模型 {preferred!r}")
+    if len(candidates) == 1:
+        return candidates[0]
+    raise ValueError("需要与目录同名的主 KN5，或目录中唯一的 KN5")
+
+
+def read_ai_bytes(stream, count):
+    data = stream.read(count)
+    if len(data) != count:
+        raise ValueError("ai/fast_lane.ai 文件不完整")
+    return data
+
+
 class Track:
     def __init__(self, track_dir=None, geometry=False):
         if track_dir is None:
@@ -23,15 +51,7 @@ class Track:
             self.gates = [(self._line[i], self._unit[i], 4.) for i in (0, len(t)//2)]
             return
         self.root = Path(track_dir).resolve()
-        name = self.root.name
-        model = self.root / (name + ".kn5")
-        if not model.exists():
-            candidates = sorted(self.root.glob("*.kn5"))
-            if len(candidates) != 1:
-                raise ValueError(
-                    "Select a track with one base KN5; multi-model layouts need an importer"
-                )
-            model = candidates[0]
+        model = base_kn5(self.root)
         self.model_path = model
         self.render_mesh, nodes, self.mesh_info = load_kn5(
             model,
@@ -41,14 +61,15 @@ class Track:
             material_overrides=replacements(self.root / "extension/ext_config.ini"),
         )
         with (self.root / "ai/fast_lane.ai").open("rb") as f:
-            version, n, _, _ = struct.unpack("<4i", f.read(16))
+            version, n, _, _ = struct.unpack("<4i", read_ai_bytes(f, 16))
             if version != 7 or not 3 <= n <= 100000:
                 raise ValueError("Expected a v7 AI line with at least three points")
-            line = np.array([struct.unpack("<4fi", f.read(20))[:3] for _ in range(n)])
-            (ne,) = struct.unpack("<i", f.read(4))
+            points = struct.iter_unpack("<4fi", read_ai_bytes(f, 20 * n))
+            line = np.array([point[:3] for point in points])
+            (ne,) = struct.unpack("<i", read_ai_bytes(f, 4))
             if ne != n:
                 raise ValueError("Missing AI spline lane widths")
-            detail = np.frombuffer(f.read(72 * n), dtype="<f4").reshape(n, 18)
+            detail = np.frombuffer(read_ai_bytes(f, 72 * n), dtype="<f4").reshape(n, 18)
         if not np.isfinite(line).all():
             raise ValueError("Invalid AI spline coordinates")
         self.name = self.root.name
