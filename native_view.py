@@ -1,0 +1,643 @@
+"""OpenGL geometry and driving instruments. The GL context is owned by native_ui."""
+
+import ctypes as C
+import glob
+import math
+from functools import lru_cache
+from pathlib import Path
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+
+class GL:
+    """Compatibility-profile entrypoints resolved through the active SDL context."""
+
+    def __init__(self, sdl):
+        i, u, f, d, p, b = (
+            C.c_int,
+            C.c_uint,
+            C.c_float,
+            C.c_double,
+            C.c_void_p,
+            C.c_ubyte,
+        )
+        specs = {
+            "ClearColor": (f, f, f, f),
+            "Clear": (u,),
+            "Enable": (u,),
+            "Disable": (u,),
+            "MatrixMode": (u,),
+            "LoadIdentity": (),
+            "LoadMatrixf": (p,),
+            "Ortho": (d, d, d, d, d, d),
+            "Frustum": (d, d, d, d, d, d),
+            "Viewport": (i, i, i, i),
+            "PushMatrix": (),
+            "PopMatrix": (),
+            "Translatef": (f, f, f),
+            "Rotatef": (f, f, f, f),
+            "Scalef": (f, f, f),
+            "DepthFunc": (u,),
+            "LineWidth": (f,),
+            "GenBuffers": (i, p),
+            "BindBuffer": (u, u),
+            "BufferData": (u, C.c_ssize_t, p, u),
+            "DeleteBuffers": (i, p),
+            "EnableClientState": (u,),
+            "DisableClientState": (u,),
+            "VertexPointer": (i, u, i, p),
+            "ColorPointer": (i, u, i, p),
+            "TexCoordPointer": (i, u, i, p),
+            "AlphaFunc": (u, f),
+            "GetIntegerv": (u, p),
+            "DrawElements": (u, i, u, p),
+            "Begin": (u,),
+            "End": (),
+            "Color4ub": (b, b, b, b),
+            "Vertex2f": (f, f),
+            "Vertex3f": (f, f, f),
+            "TexCoord2f": (f, f),
+            "GenTextures": (i, p),
+            "DeleteTextures": (i, p),
+            "BindTexture": (u, u),
+            "TexParameteri": (u, u, i),
+            "TexImage2D": (u, i, i, i, i, i, u, u, p),
+            "BlendFunc": (u, u),
+            "PixelStorei": (u, i),
+            "ReadPixels": (i, i, i, i, u, u, p),
+        }
+        for name, args in specs.items():
+            addr = sdl.GL_GetProcAddress(("gl" + name).encode())
+            if not addr:
+                raise RuntimeError("OpenGL 2.1 function unavailable: " + name)
+            setattr(self, name, C.CFUNCTYPE(None, *args)(addr))
+
+
+class Textures:
+    """GL texture objects shared by all batches using the same decoded source image."""
+
+    def __init__(self, gl):
+        self.gl = gl
+        self.cache = {}
+        limit = C.c_int()
+        gl.GetIntegerv(0x0D33, C.byref(limit))  # GL_MAX_TEXTURE_SIZE
+        self.max_size = max(1, limit.value)
+
+    def upload(self, source):
+        key = id(source)
+        if key in self.cache:
+            return self.cache[key][1]
+        gl = self.gl
+        handle = C.c_uint()
+        gl.GenTextures(1, C.byref(handle))
+        gl.BindTexture(0x0DE1, handle.value)
+        gl.TexParameteri(0x0DE1, 0x2800, 0x2601)  # linear magnification
+        gl.TexParameteri(0x0DE1, 0x2801, 0x2703)  # trilinear minification
+        gl.TexParameteri(0x0DE1, 0x2802, 0x2901)  # repeat in S and T
+        gl.TexParameteri(0x0DE1, 0x2803, 0x2901)
+        # GL 1.4 compatibility contexts generate the mip chain on the initial upload.
+        gl.TexParameteri(0x0DE1, 0x8191, 1)
+        image = source if source.mode == "RGBA" else source.convert("RGBA")
+        if max(image.size) > self.max_size:
+            image = image.copy()
+            image.thumbnail((self.max_size, self.max_size), Image.Resampling.LANCZOS)
+        # The mesh UV convention assigns V=0 to the first image row.
+        gl.TexImage2D(
+            0x0DE1,
+            0,
+            0x8058,
+            image.width,
+            image.height,
+            0,
+            0x1908,
+            0x1401,
+            image.tobytes(),
+        )
+        self.cache[key] = (source, handle.value)
+        return handle.value
+
+    def close(self):
+        if self.cache:
+            handles = (C.c_uint * len(self.cache))(*(h for _, h in self.cache.values()))
+            self.gl.DeleteTextures(len(handles), handles)
+            self.cache.clear()
+
+
+class Geometry:
+    def __init__(self, gl, meshes, textures, spatial=False):
+        self.gl, self.groups = gl, []
+        vertices, colors, uv_arrays, blocks = [], [], [], {}
+        total = 0
+        self.min_y = math.inf
+        min_z, max_z = math.inf, -math.inf
+        self.length = 1.0
+        for mesh in meshes:
+            raw_vertices, raw_faces, rgb = mesh[:3]
+            xyz = np.ascontiguousarray(raw_vertices, dtype=np.float32)
+            face = np.asarray(raw_faces, dtype=np.uint32).reshape(-1, 3)
+            if not len(face) or not len(xyz):
+                continue
+            texture = 0
+            alpha_test = False
+            if len(mesh) >= 5 and mesh[3] is not None and mesh[4] is not None:
+                uv = np.ascontiguousarray(mesh[3], dtype=np.float32)
+                if uv.shape != (len(xyz), 2) or not np.isfinite(uv).all():
+                    raise ValueError("Invalid mesh texture coordinates")
+                texture = textures.upload(mesh[4])
+                alpha_test = bool(mesh[5]) if len(mesh) > 5 else False
+            else:
+                uv = np.zeros((len(xyz), 2), dtype=np.float32)
+            uv_arrays.append(uv)
+            self.min_y = min(self.min_y, float(xyz[:, 1].min()))
+            min_z = min(min_z, float(xyz[:, 2].min()))
+            max_z = max(max_z, float(xyz[:, 2].max()))
+            # Area-weighted vertex normals supply low-cost diffuse shading for the
+            # original material colours, including meshes with inconsistent winding.
+            tri = xyz[face]
+            normal = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+            normal[normal[:, 1] < 0] *= -1
+            index = face.ravel()
+            normals = np.column_stack(
+                [
+                    np.bincount(
+                        index, weights=np.repeat(normal[:, j], 3), minlength=len(xyz)
+                    )
+                    for j in range(3)
+                ]
+            )
+            normals /= np.maximum(1e-9, np.linalg.norm(normals, axis=1, keepdims=True))
+            light = np.clip(0.70 + 0.40 * (normals @ [-0.38, 0.83, 0.41]), 0.41, 1.12)
+            color = np.zeros((len(xyz), 4), np.uint8)
+            # A small sky reflection preserves the shape of bare carbon and black rubber.
+            sky = (
+                np.zeros(len(xyz))
+                if spatial
+                else 12 + 22 * np.maximum(0, normals @ [-0.26, 0.60, -0.75]) ** 4
+            )
+            if texture:
+                # Fixed-function diffuse lighting, modulated with the source albedo.
+                # Convert relative linear light to a multiplier for the sRGB texture;
+                # explicit zero lighting on placeholder materials remains black.
+                if len(mesh) > 6 and mesh[6] is not None:
+                    ambient, diffuse = mesh[6]
+                    sun = np.maximum(0.0, normals @ [-0.38, 0.83, 0.41])
+                    light = np.maximum(0.0, ambient + diffuse * sun) ** (1 / 2.2)
+                color[:, :3] = np.clip(255 * light[:, None], 0, 255)
+            else:
+                color[:, :3] = np.clip(
+                    np.asarray(rgb, dtype=float) * light[:, None] + sky[:, None], 0, 255
+                )
+            color[:, 3] = 255
+            vertices.append(xyz)
+            colors.append(color)
+            indices = face + total
+            total += len(xyz)
+            if spatial:
+                xz = tri[:, :, [0, 2]]
+                tile = np.floor(xz.mean(axis=1) / 35).astype(np.int32)
+                # Enormous ground polygons cannot be culled by their centroid.
+                large = np.ptp(xz, axis=1).max(axis=1) > 45
+                keys = (tile[:, 0].astype(np.int64) << 32) | (
+                    tile[:, 1].astype(np.int64) & 0xFFFFFFFF
+                )
+                keys[large] = np.iinfo(np.int64).max
+                order = np.argsort(keys, kind="stable")
+                for part in np.split(order, np.flatnonzero(np.diff(keys[order])) + 1):
+                    key = None if large[part[0]] else tuple(tile[part[0]])
+                    blocks.setdefault((texture, alpha_test, key), []).append(
+                        indices[part]
+                    )
+            else:
+                blocks.setdefault((texture, alpha_test, None), []).append(indices)
+        self.ids = (C.c_uint * 4)()
+        gl.GenBuffers(4, self.ids)
+        if not vertices:
+            self.min_y = 0
+            return
+        self.length = max(max_z - min_z, 0.5)
+        all_faces, offset = [], 0
+        for (texture, alpha_test, key), chunks in sorted(
+            blocks.items(), key=lambda entry: entry[0][:2]
+        ):
+            length = sum(chunk.size for chunk in chunks)
+            self.groups.append((texture, alpha_test, key, length, offset * 4))
+            all_faces.extend(chunks)
+            offset += length
+        for target, id_, data in (
+            (0x8892, self.ids[0], np.concatenate(vertices)),
+            (0x8892, self.ids[1], np.concatenate(colors)),
+            (0x8893, self.ids[2], np.concatenate(all_faces)),
+            (0x8892, self.ids[3], np.concatenate(uv_arrays)),
+        ):
+            gl.BindBuffer(target, id_)
+            gl.BufferData(target, data.nbytes, data.ctypes.data, 0x88E4)
+        gl.BindBuffer(0x8892, 0)
+        gl.BindBuffer(0x8893, 0)
+
+    def draw(self, camera=None):
+        gl = self.gl
+        gl.EnableClientState(0x8074)
+        gl.EnableClientState(0x8076)
+        gl.BindBuffer(0x8892, self.ids[0])
+        gl.VertexPointer(3, 0x1406, 0, None)
+        gl.BindBuffer(0x8892, self.ids[1])
+        gl.ColorPointer(4, 0x1401, 0, None)
+        gl.BindBuffer(0x8893, self.ids[2])
+        gl.BindBuffer(0x8892, self.ids[3])
+        gl.TexCoordPointer(2, 0x1406, 0, None)
+        gl.EnableClientState(0x8078)
+        material = None
+        for texture, alpha_test, key, count, offset in self.groups:
+            if camera is not None and key is not None:
+                x, z, sin, cos, aspect = camera
+                dx, dz = 35 * (key[0] + 0.5) - x, 35 * (key[1] + 0.5) - z
+                depth = dx * sin + dz * cos
+                if (
+                    depth < -58
+                    or depth > 300
+                    or abs(dx * cos - dz * sin) > max(0, depth) * aspect + 65
+                ):
+                    continue
+            if material != (texture, alpha_test):
+                if texture:
+                    gl.Enable(0x0DE1)
+                    gl.BindTexture(0x0DE1, texture)
+                else:
+                    gl.Disable(0x0DE1)
+                if alpha_test:
+                    gl.Enable(0x0BC0)
+                    gl.AlphaFunc(0x0204, 0.4)  # GL_GREATER
+                else:
+                    gl.Disable(0x0BC0)
+                material = texture, alpha_test
+            gl.DrawElements(4, count, 0x1405, offset)
+        gl.Disable(0x0DE1)
+        gl.Disable(0x0BC0)
+        gl.DisableClientState(0x8078)
+        gl.DisableClientState(0x8074)
+        gl.DisableClientState(0x8076)
+        gl.BindBuffer(0x8892, 0)
+        gl.BindBuffer(0x8893, 0)
+
+    def close(self):
+        self.gl.DeleteBuffers(4, self.ids)
+
+
+def heading_marker():
+    """Unit arrowhead for a body without a visual mesh; +Z is forward."""
+    vertices = [(0, 0, 1), (-0.5, 0, -0.5), (0.5, 0, -0.5), (0, 0.5, 0)]
+    faces = [(0, 1, 3), (0, 3, 2), (1, 2, 3), (0, 2, 1)]
+    return [(vertices, faces, (234, 172, 60))]
+
+
+def ribbon(track):
+    lr = list(zip(track.left, track.right))
+    if len(lr) < 2:
+        return []
+    vertices = [(x, 0, z) for pair in lr for x, z in pair]
+    faces = []
+    for i in range(len(lr)):
+        j = (i + 1) % len(lr)
+        faces.extend([(2 * i, 2 * j, 2 * i + 1), (2 * i + 1, 2 * j, 2 * j + 1)])
+    return [(vertices, faces, (89, 94, 95))]
+
+
+@lru_cache(maxsize=24)
+def font(size, bold=False):
+    name = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
+    try:
+        return ImageFont.truetype(name, size)
+    except OSError:
+        candidates = sorted(
+            glob.glob("/nix/store/*dejavu-fonts*/share/fonts/truetype/" + name)
+        )
+        if candidates:
+            return ImageFont.truetype(candidates[0], size)
+        return ImageFont.load_default(size=size)
+
+
+def label(draw, x, y, text, size=14, color=(228, 237, 232), bold=False):
+    draw.text((x, y), str(text), font=font(size, bold), fill=color, anchor="lt")
+
+
+class View:
+    def __init__(self, sdl, window, sim):
+        self.sdl, self.window, self.sim = sdl, window, sim
+        self.gl = g = GL(sdl)
+        self.textures = Textures(g)
+        track_mesh = getattr(sim.track, "render_mesh", None)
+        self.real_track = bool(track_mesh)
+        self.track = Geometry(
+            g, track_mesh if self.real_track else ribbon(sim.track), self.textures, True
+        )
+        car_mesh = getattr(sim, "car_mesh", None)
+        self.car = Geometry(
+            g, car_mesh if car_mesh else heading_marker(), self.textures
+        )
+        self.tex = C.c_uint()
+        g.GenTextures(1, C.byref(self.tex))
+        g.BindTexture(0x0DE1, self.tex.value)
+        for param in (0x2801, 0x2800):
+            g.TexParameteri(0x0DE1, param, 0x2601)
+        g.Enable(0x0B71)
+        g.DepthFunc(0x0203)
+        self.center = np.asarray(sim.track.center, dtype=float)
+        self.map_image = Image.new("RGBA", (186, 132), (16, 24, 29, 218))
+        self.extent = None
+        if len(self.center):
+            self.extent = self.center.min(axis=0), self.center.max(axis=0)
+            low, high = self.extent
+            self.map_scale = min(
+                158 / max(1, high[0] - low[0]), 106 / max(1, high[1] - low[1])
+            )
+            self.map_mid = (low + high) / 2
+            points = [self.map_point(x, z) for x, z in self.center]
+            if len(points) > 1:
+                ImageDraw.Draw(self.map_image).line(
+                    points + [points[0]], fill=(167, 180, 176), width=2
+                )
+        self.size = (0, 0)
+        self.cached_title = None
+        self.track_name = str(getattr(sim.track, "name", "") or "Course")
+
+    def map_point(self, x, z):
+        return (
+            93 + (x - self.map_mid[0]) * self.map_scale,
+            66 - (z - self.map_mid[1]) * self.map_scale,
+        )
+
+    def projection(self, w, h, camera, state):
+        g = self.gl
+        x, z, angle = state.x, state.z, state.heading
+        sn, cs = math.sin(angle), math.cos(angle)
+        ground = (
+            self.sim.track.height_at(x, z)
+            if hasattr(self.sim.track, "height_at")
+            else 0.0
+        )
+        g.MatrixMode(0x1701)
+        g.LoadIdentity()
+        if camera == "map":
+            low, high = (
+                self.extent
+                if self.extent is not None
+                else (np.array([x, z]), np.array([x, z]))
+            )
+            cx, cz = (low + high) / 2
+            half = max(8, (high[1] - low[1]) * 0.57, (high[0] - low[0]) * h / w * 0.57)
+            self.map_units_per_pixel = 2 * half / h
+            g.Ortho(-half * w / h, half * w / h, -half, half, -1000, 1000)
+            matrix = np.array(
+                [[1, 0, 0, -cx], [0, 0, 1, -cz], [0, 1, 0, -ground], [0, 0, 0, 1]],
+                np.float32,
+            )
+            view = None
+        else:
+            near = 0.13
+            top = near * math.tan(math.radians(30))
+            g.Frustum(-top * w / h, top * w / h, -top, top, near, 550)
+            length = self.car.length
+            dist, up, pitch = (
+                (-0.35 * length, 0.4 * length, 0.08)
+                if camera == "nose"
+                else (1.6 * length, 0.75 * length, 0.18)
+            )
+            eye = np.array([x - dist * sn, ground + up, z - dist * cs])
+            forward = np.array(
+                [sn * math.cos(pitch), -math.sin(pitch), cs * math.cos(pitch)]
+            )
+            right = np.array([cs, 0, -sn])
+            upvec = np.cross(forward, right)
+            matrix = np.eye(4, dtype=np.float32)
+            matrix[:3, :3] = [right, upvec, -forward]
+            matrix[:3, 3] = -matrix[:3, :3] @ eye
+            view = eye[0], eye[2], sn, cs, (w / h) * math.tan(math.radians(30))
+        g.MatrixMode(0x1700)
+        g.LoadMatrixf(np.ascontiguousarray(matrix.T).ctypes.data)
+        return view, ground
+
+    def panel(self, image, x, y):
+        gl = self.gl
+        w, h = image.size
+        gl.TexImage2D(0x0DE1, 0, 0x1908, w, h, 0, 0x1908, 0x1401, image.tobytes())
+        gl.Begin(7)
+        for u, v in ((0, 0), (0, 1), (1, 1), (1, 0)):
+            gl.TexCoord2f(u, v)
+            gl.Vertex2f(x + u * w, y + v * h)
+        gl.End()
+
+    def render(self, camera, cmd, paused, calibration, help_open):
+        g = self.gl
+        width, height = C.c_int(), C.c_int()
+        self.sdl.GL_GetDrawableSize(self.window, C.byref(width), C.byref(height))
+        w, h = max(1, width.value), max(1, height.value)
+        self.size = w, h
+        st = self.sim.state
+        g.Viewport(0, 0, w, h)
+        g.ClearColor(0.63, 0.74, 0.79, 1)
+        g.Clear(0x4100)
+        if camera != "map":
+            g.MatrixMode(0x1701)
+            g.LoadIdentity()
+            g.MatrixMode(0x1700)
+            g.LoadIdentity()
+            g.Disable(0x0B71)
+            g.Begin(7)
+            for sx, sy, tint in [
+                (-1, 1, (101, 156, 187)),
+                (1, 1, (101, 156, 187)),
+                (1, -0.25, (205, 219, 219)),
+                (-1, -0.25, (205, 219, 219)),
+            ]:
+                g.Color4ub(*tint, 255)
+                g.Vertex2f(sx, sy)
+            g.End()
+            g.Enable(0x0B71)
+        view, ground = self.projection(w, h, camera, st)
+        # Geometric ground remains visible outside the source mesh and in the fallback.
+        g.Color4ub(122, 137, 111, 255)
+        g.Begin(7)
+        for dx, dz in ((-1600, -1600), (-1600, 1600), (1600, 1600), (1600, -1600)):
+            g.Vertex3f(st.x + dx, ground - 0.35, st.z + dz)
+        g.End()
+        self.track.draw(view)
+        if camera != "nose":
+            g.PushMatrix()
+            g.Translatef(st.x, ground + 0.015 - self.car.min_y, st.z)
+            g.Rotatef(math.degrees(st.heading), 0, 1, 0)
+            self.car.draw()
+            g.PopMatrix()
+        if camera == "map":
+            g.Disable(0x0B71)
+            g.LineWidth(2.0)
+            g.Color4ub(176, 223, 215, 255)
+            g.Begin(2)  # GL_LINE_LOOP along the source AI centreline.
+            for x, z in self.center:
+                g.Vertex3f(x, ground, z)
+            g.End()
+            g.PushMatrix()
+            g.Translatef(st.x, ground, st.z)
+            g.Rotatef(math.degrees(st.heading), 0, 1, 0)
+            factor = self.map_units_per_pixel
+            g.Scalef(factor, 1, factor)
+            g.Begin(4)
+            g.Color4ub(255, 202, 73, 255)
+            for x, z in [(0, 9), (-5, -5), (5, -5)]:
+                g.Vertex3f(x, 0, z)
+            g.End()
+            g.PopMatrix()
+        g.MatrixMode(0x1701)
+        g.LoadIdentity()
+        g.Ortho(0, w, h, 0, -1, 1)
+        g.MatrixMode(0x1700)
+        g.LoadIdentity()
+        g.Disable(0x0B71)
+        g.Enable(0x0DE1)
+        g.BindTexture(0x0DE1, self.tex.value)
+        g.Enable(0x0BE2)
+        g.BlendFunc(0x0302, 0x0303)
+        g.Color4ub(255, 255, 255, 255)
+        if self.cached_title is None:
+            im = Image.new("RGBA", (320, 54), (16, 24, 29, 222))
+            d = ImageDraw.Draw(im)
+            d.rectangle((0, 0, 4, 53), fill=(108, 235, 172))
+            label(d, 15, 10, "driving-lab", 17, bold=True)
+            label(
+                d, 16, 32, self.track_name.replace("_", " "), 12, color=(168, 190, 176)
+            )
+            self.cached_title = im
+        title = self.cached_title.copy()
+        recording = self.sim.recording
+        d = ImageDraw.Draw(title)
+        indicator = (247, 111, 93) if recording else (158, 171, 167)
+        d.ellipse((235, 14, 243, 22), fill=indicator)
+        label(
+            d, 249, 11, "REC" if recording else "STOP", 13, color=indicator, bold=True
+        )
+        label(d, 249, 32, "F3", 11, color=(168, 190, 176))
+        self.panel(title, 18, 16)
+        if camera != "map" and len(self.center) and w > 560:
+            im = self.map_image.copy()
+            d = ImageDraw.Draw(im)
+            px, py = self.map_point(st.x, st.z)
+            d.ellipse(
+                (px - 5, py - 5, px + 5, py + 5),
+                fill=(246, 199, 75),
+                outline=(255, 254, 235),
+                width=1,
+            )
+            d.line(
+                (
+                    px,
+                    py,
+                    px + 10 * math.sin(st.heading),
+                    py - 10 * math.cos(st.heading),
+                ),
+                fill=(255, 255, 255),
+                width=2,
+            )
+            self.panel(im, w - 204, 16)
+        hud = Image.new("RGBA", (min(550, w - 12), 102), (16, 24, 29, 232))
+        d = ImageDraw.Draw(hud)
+        label(d, 13, 12, f"{abs(st.speed_kmh):.0f}", 40, bold=True)
+        label(d, 14, 65, "km/h", 14, color=(181, 201, 191))
+        gear = {1: "D", 0: "N", -1: "R"}.get(st.gear, str(st.gear))
+        label(d, 105, 14, str(gear), 32, color=(251, 210, 89), bold=True)
+        label(d, 105, 65, "GEAR", 11, color=(181, 201, 191))
+        enabled = bool(getattr(st, "enabled", cmd.get("enabled", True)))
+        label(
+            d,
+            158,
+            13,
+            "INPUT ON" if enabled else "INPUT OFF",
+            15,
+            color=(109, 234, 168) if enabled else (255, 201, 91),
+            bold=True,
+        )
+        label(d, 158, 41, str(getattr(st, "mode", "")), 14)
+        lap = getattr(st, "lap", None)
+        clock = f"{int(st.time_s // 60):02d}:{st.time_s % 60:05.2f}"
+        label(d, 158, 66, clock + (f"   Lap {lap}" if lap is not None else ""), 12)
+        for y, key, title, color in [
+            (16, "throttle", "GAS", (96, 215, 158)),
+            (43, "brake", "BRK", (242, 111, 84)),
+        ]:
+            label(d, 304, y, title, 11)
+            d.rectangle((343, y + 1, 446, y + 8), fill=(64, 78, 78))
+            val = max(0, min(1, float(cmd.get(key, 0))))
+            if val:
+                d.rectangle((343, y + 1, 343 + 103 * val, y + 8), fill=color)
+        label(d, 304, 67, f"Steer {float(cmd.get('steer_deg', 0)):+.0f}°", 13)
+        if getattr(st, "penalty_s", 0) > 0:
+            label(d, 415, 67, f"+{st.penalty_s:g} s", 13, color=(255, 194, 110))
+        self.panel(hud, 8, h - 110)
+        if w >= 820:
+            im = Image.new("RGBA", (212, 30), (16, 24, 29, 199))
+            d = ImageDraw.Draw(im)
+            label(d, 9, 9, "Tab  Camera      H  Controls", 12)
+            self.panel(im, w - im.width - 16, h - 42)
+        if calibration or help_open or paused or self.sim.use_scripted_input:
+            if calibration:
+                lines = [
+                    "Axis calibration",
+                    f"{calibration.stage + 1}/5   "
+                    + calibration.prompts[calibration.stage],
+                    "Enter  Capture position     F2  Cancel",
+                ]
+                if calibration.error:
+                    lines.append(calibration.error)
+            elif help_open:
+                lines = [
+                    "Driving controls",
+                    "W / ↑  Throttle     S / ↓ / Space  Brake     A D / ← →  Steer",
+                    "E  Toggle input     F / N / B  Forward / neutral / reverse",
+                    "Tab  Camera     P  Pause     R  Reset    F2  Calibrate axes     Esc  Quit",
+                    "Mapped pad:  A  Toggle input    Y / B / Back  Forward / neutral / reverse",
+                    (
+                        "F3  Stop recording and export CSV"
+                        if recording
+                        else "F3  Start a new recording"
+                    )
+                    + "     H  Close controls",
+                ]
+            else:
+                lines = ["Paused" if paused else "Script playback"]
+            im = Image.new(
+                "RGBA",
+                (
+                    min(w - 16, max(170, max(len(v) for v in lines) * 8 + 36)),
+                    32 + 22 * len(lines),
+                ),
+                (15, 25, 28, 234),
+            )
+            d = ImageDraw.Draw(im)
+            for i, v in enumerate(lines):
+                label(
+                    d,
+                    14,
+                    12 + i * 23,
+                    v,
+                    17 if i == 0 else 13,
+                    color=(133, 240, 181) if i == 0 else (232, 237, 234),
+                    bold=i == 0,
+                )
+            self.panel(im, (w - im.width) // 2, 90 if len(lines) > 1 else 16)
+        g.Disable(0x0DE1)
+        g.Disable(0x0BE2)
+        g.Enable(0x0B71)
+
+    def screenshot(self, path):
+        w, h = self.size
+        image = np.empty((h, w, 3), dtype=np.uint8)
+        self.gl.PixelStorei(0x0D05, 1)
+        self.gl.ReadPixels(0, 0, w, h, 0x1907, 0x1401, image.ctypes.data)
+        p = Path(path).expanduser()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(np.flipud(image)).save(p)
+
+    def close(self):
+        self.car.close()
+        self.track.close()
+        self.gl.DeleteTextures(1, C.byref(self.tex))
+        self.textures.close()

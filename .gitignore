@@ -1,0 +1,24 @@
+# Only reviewed public source belongs in the repository. Add new source explicitly.
+/*
+!/.gitignore
+!/README.md
+!/run
+!/default.nix
+!/shell.nix
+!/main.py
+!/vehicle.py
+!/track.py
+!/kn5.py
+!/controls.py
+!/csp_config.py
+!/recorder.py
+!/verify.py
+!/native_controls.py
+!/native_ui.py
+!/native_view.py
+!/test_native_controls.py
+!/test_vehicle.py
+!/examples/
+/examples/*
+!/examples/line_follower.py
+!/examples/stdio_driver.py

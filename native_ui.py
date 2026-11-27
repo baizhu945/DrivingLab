@@ -1,0 +1,175 @@
+"""Native SDL2 and OpenGL driving window."""
+
+import ctypes as C
+import os
+import struct
+import time
+from pathlib import Path
+
+from native_controls import SDL, Calibration, Devices, Inputs, list_devices
+
+__all__ = ["add_ui_args", "list_devices", "run_ui"]
+
+
+def add_ui_args(parser):
+    ui = parser.add_argument_group("native driving window")
+    ui.add_argument("--size", default="1100x720", metavar="WIDTHxHEIGHT")
+    ui.add_argument("--camera", choices=("chase", "nose", "map"), default="chase")
+    ui.add_argument("--fps", default=60, type=int, help="render frame rate cap")
+    ui.add_argument(
+        "--controls",
+        default=str(
+            Path(os.getenv("XDG_DATA_HOME", Path.home() / ".local/share"))
+            / "driving-lab"
+            / "controls.json"
+        ),
+        help="axis/button profile; F2 writes completed calibration here",
+    )
+    ui.add_argument(
+        "--axis",
+        action="append",
+        default=[],
+        metavar="ROLE=DEVICE:AXIS:LOW:HIGH[:DEADZONE[:CENTER]]",
+        help="raw steering endpoints are full right/left; pedal endpoints released/pressed",
+    )
+    ui.add_argument(
+        "--button",
+        action="append",
+        default=[],
+        metavar="ROLE=DEVICE:BUTTON",
+        help="enable, forward, neutral or reverse",
+    )
+    ui.add_argument(
+        "--ui-frames", type=int, help="exit after rendering this many frames"
+    )
+    ui.add_argument("--screenshot", metavar="PNG", help="save the final rendered frame")
+
+
+def run_ui(sim, args):
+    from native_view import View
+
+    try:
+        width, height = map(int, args.size.lower().split("x"))
+    except ValueError as error:
+        raise ValueError("--size must be WIDTHxHEIGHT") from error
+    if not (320 <= width <= 7680 and 240 <= height <= 4320):
+        raise ValueError("--size must be between 320x240 and 7680x4320")
+    if not 1 <= args.fps <= 360 or (args.ui_frames is not None and args.ui_frames < 1):
+        raise ValueError("--fps must be 1..360 and --ui-frames positive")
+    if os.environ.get("DRIVING_LAB_GL"):
+        os.environ.setdefault("SDL_OPENGL_LIBRARY", os.environ["DRIVING_LAB_GL"])
+    s = SDL(True)
+    window = context = devices = view = None
+    try:
+        for attr, value in ((5, 1), (6, 24), (17, 2), (18, 1)):
+            s.GL_SetAttribute(attr, value)
+        window = s.CreateWindow(
+            b"driving-lab",
+            0x2FFF0000,
+            0x2FFF0000,
+            width,
+            height,
+            0x26,
+        )
+        if not window:
+            raise RuntimeError("SDL window: " + s.error())
+        context = s.GL_CreateContext(window)
+        if not context:
+            raise RuntimeError("OpenGL context: " + s.error())
+        s.GL_SetSwapInterval(0)
+        devices = Devices(s)
+        inputs = Inputs(devices, args)
+        view = View(s, window, sim)
+        event = C.create_string_buffer(64)
+        frames = 0
+        accumulator = 0.0
+        previous = time.monotonic()
+        paused = show_help = quit_request = False
+        calibration = None
+        cameras = ["chase", "nose", "map"]
+        camera = args.camera
+        cmd = {}
+        key_actions = {
+            8: "enable",
+            9: "forward",
+            17: "neutral",
+            5: "reverse",
+        }
+        while True:
+            start = time.monotonic()
+            elapsed = min(0.25, start - previous)
+            previous = start
+            while s.PollEvent(event):
+                (kind,) = struct.unpack_from("=I", event.raw)
+                if kind == 0x100 or (kind == 0x200 and event[12] == bytes([14])):
+                    quit_request = True
+                elif kind in (0x605, 0x606, 0x653, 0x654):
+                    devices.refresh()
+                elif kind == 0x300 and event[13] == b"\x00":
+                    (key,) = struct.unpack_from("=i", event.raw, 16)
+                    if key == 41:
+                        if calibration:
+                            calibration = None
+                        elif show_help:
+                            show_help = False
+                        else:
+                            quit_request = True
+                    elif key == 59 and not sim.use_scripted_input:
+                        calibration = None if calibration else Calibration(inputs)
+                    elif calibration:
+                        if key in (40, 88) and calibration.capture():
+                            calibration = None
+                    elif key == 60:
+                        sim.toggle_recording()
+                    elif key == 43:
+                        camera = cameras[(cameras.index(camera) + 1) % len(cameras)]
+                    elif key == 11:
+                        show_help = not show_help
+                    elif key == 19:
+                        paused = not paused
+                    elif key == 21:
+                        sim.reset()
+                        inputs.reset()
+                        accumulator = 0
+                    elif key in key_actions and not sim.use_scripted_input:
+                        inputs.action(key_actions[key])
+            s.JoystickUpdate()
+            inputs.update_buttons(
+                suppress=calibration or sim.use_scripted_input or paused
+            )
+            keys = C.cast(s.GetKeyboardState(None), C.POINTER(C.c_uint8))
+            if not (paused or calibration or quit_request):
+                accumulator += elapsed
+                while accumulator >= sim.dt and not sim.finished:
+                    cmd = (
+                        sim.control_at_time()
+                        if sim.use_scripted_input
+                        else inputs.command(keys, sim.dt, sim.steer_lock_deg)
+                    )
+                    sim.step(cmd)
+                    accumulator -= sim.dt
+            else:
+                accumulator = 0.0
+            view.render(camera, cmd, paused, calibration, show_help)
+            frames += 1
+            done = (
+                quit_request
+                or sim.finished
+                or (args.ui_frames and frames >= args.ui_frames)
+            )
+            if done and args.screenshot:
+                view.screenshot(args.screenshot)
+            s.GL_SwapWindow(window)
+            if done:
+                return
+            time.sleep(max(0.0, 1 / args.fps - (time.monotonic() - start)))
+    finally:
+        if view:
+            view.close()
+        if devices:
+            devices.close()
+        if context:
+            s.GL_DeleteContext(context)
+        if window:
+            s.DestroyWindow(window)
+        s.Quit()

@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Driving Lab: fixed-step driving with local assets and optional input replay."""
+
+import argparse
+import math
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+
+import numpy as np
+
+from controls import CSVDriver, ExternalDriver, PythonDriver
+from kn5 import load_kn5
+from recorder import Recorder
+from track import Track
+from vehicle import Vehicle
+
+
+ACTIONS = ("steer_deg", "throttle", "brake", "gear", "enabled")
+OBSERVATIONS = ("x", "z", "heading", "speed_kmh", "yaw_rate", "lap", "progress")
+
+
+class Simulation:
+    def __init__(self, args):
+        self.args = args
+        self.dt = 1 / args.hz
+        self.track = Track(args.track_dir, geometry=not args.headless)
+        self.car_mesh = []
+        if args.mesh and not args.headless:
+            self.car_mesh = load_kn5(args.mesh, textured=True, texture_dir=args.textures)[0]
+        self.vehicle = Vehicle(config=args.vehicle_config, dt=self.dt)
+        self.steer_lock_deg = self.vehicle.steer_lock
+        self.csv = CSVDriver(args.csv) if args.csv else None
+        self.use_scripted_input = bool(self.csv or args.controller or args.external)
+        self.driver = self.recorder = None
+        self.recording = False
+        self.reset()
+
+    def reset(self):
+        self.close()
+        if self.args.controller:
+            self.driver = PythonDriver(self.args.controller)
+        elif self.args.external:
+            self.driver = ExternalDriver(self.args.external)
+        self.tick, self.laps, self.next_gate = 0, 0, 0
+        self.crossed_start = self.finished = False
+        self.track.segment = None
+        x, z, heading = self.track.start
+        if self.args.spawn == "recorded":
+            if not self.csv or not self.csv.has_ref:
+                raise ValueError("Recorded spawn requires CSV world coordinates")
+            x, z = self.csv.rows[0][4:6]
+        if self.args.heading is not None:
+            heading = math.radians(self.args.heading)
+        self.state = SimpleNamespace(**self.vehicle.reset(x, z, heading))
+        self.state.lap = 0
+        self.observe()
+        duration = self.csv.duration if self.csv else math.inf
+        if self.args.seconds is not None:
+            duration = min(duration, self.args.seconds)
+        self.limit = math.ceil(duration / self.dt) if math.isfinite(duration) else math.inf
+        if self.args.output:
+            self.toggle_recording()
+
+    def observe(self):
+        s = self.state
+        progress = self.track.progress(s.x, s.z)
+        lookahead = max(4., min(12., 4. + .18*s.speed_kmh))
+        target = (progress * self.track.length + lookahead) % self.track.length
+        j = min(len(self.track.center)-1, int(np.searchsorted(self.track._cum, target, side='right'))-1)
+        point = self.track._line[j] + self.track._unit[j] * (target-self.track._cum[j])
+        dx, dz = point[0]-s.x, point[1]-s.z
+        s.progress = progress
+        self.observation = dict(vars(s), dt=self.dt, steer_lock_deg=self.steer_lock_deg,
+                                wheelbase_m=self.vehicle.parameters.wheelbase_m,
+                                steering_ratio=self.vehicle.parameters.steering_ratio,
+                                target_bearing_left_rad=(math.atan2(dx, dz)-s.heading+math.pi) % (2*math.pi)-math.pi,
+                                target_distance_m=math.hypot(dx, dz))
+
+    def control_at_time(self):
+        if self.csv:
+            _, angle, gas, brake, *_ = self.csv.sample((self.tick+1) * self.dt)
+            return dict(steer_deg=angle, throttle=gas/100, brake=brake/100, gear=1, enabled=True)
+        return self.driver.control(self.tick*self.dt, self.observation.copy())
+
+    def step(self, command):
+        if self.finished:
+            return self.observation
+        action = {k:command[k] for k in ("steer_deg", "throttle", "brake")}
+        action.update(gear=command.get("gear",1), enabled=command.get("enabled",True))
+        last = self.state
+        s = self.state = SimpleNamespace(**self.vehicle.step(**action))
+        if self.track.crossing((last.x,last.z),(s.x,s.z),self.next_gate) is not None:
+            if self.next_gate == 0:
+                self.laps += int(self.crossed_start)
+                self.crossed_start = True
+            self.next_gate = (self.next_gate+1) % len(self.track.gates)
+        s.lap = self.laps
+        self.tick += 1
+        self.observe()
+        if self.recorder:
+            self.recorder.record(self.tick, self.tick*self.dt, action, {k:getattr(s,k) for k in OBSERVATIONS})
+        self.finished = self.tick >= self.limit
+        return self.observation
+
+    def toggle_recording(self):
+        if self.recorder:
+            self.recorder.close()
+            self.recorder = None
+        else:
+            base = self.args.output or Path('runs')
+            base.mkdir(parents=True,exist_ok=True)
+            session = Path(tempfile.mkdtemp(prefix='session-',dir=base))
+            self.recorder = Recorder(session,ACTIONS,OBSERVATIONS)
+            print('Recording directory:',session)
+        self.recording = self.recorder is not None
+        return self.recording
+
+    def close(self):
+        if self.recorder:
+            self.toggle_recording()
+        if self.driver and hasattr(self.driver,'close'):
+            self.driver.close()
+        self.driver = None
+
+
+def main():
+    from native_ui import add_ui_args, list_devices, run_ui
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--track-dir', type=Path, help='external track directory containing a model and AI line')
+    parser.add_argument('--mesh', type=Path, help='external static KN5 car model')
+    parser.add_argument('--textures', type=Path, help='local texture overrides')
+    parser.add_argument('--vehicle-config', type=Path, help='optional local vehicle parameter JSON')
+    parser.add_argument('--headless', action='store_true')
+    parser.add_argument('--list-devices', action='store_true')
+    group=parser.add_mutually_exclusive_group()
+    group.add_argument('--csv',type=Path)
+    group.add_argument('--controller',type=Path)
+    group.add_argument('--external',metavar='COMMAND')
+    parser.add_argument('--spawn',choices=('track','recorded'),default='track')
+    parser.add_argument('--heading',type=float,help='initial heading in degrees from +Z towards +X')
+    parser.add_argument('--seconds',type=float)
+    parser.add_argument('--hz',type=int,default=120)
+    parser.add_argument('--output',type=Path,help='record to a new subdirectory here')
+    add_ui_args(parser)
+    args=parser.parse_args()
+    if args.list_devices:
+        list_devices()
+        return
+    if not 50<=args.hz<=1000 or (args.seconds is not None and not (math.isfinite(args.seconds) and args.seconds>0)):
+        parser.error('Expected 50..1000 Hz and a positive finite duration')
+    if args.heading is not None and not math.isfinite(args.heading):
+        parser.error('Heading must be finite')
+    if args.headless and not (args.csv or ((args.controller or args.external) and args.seconds)):
+        parser.error('Specify --csv or a controller with --seconds for a headless run')
+    sim=Simulation(args)
+    try:
+        if args.headless:
+            while not sim.finished:
+                sim.step(sim.control_at_time())
+        else:
+            run_ui(sim,args)
+    finally:
+        sim.close()
+        sim.vehicle.close()
+
+
+if __name__=='__main__':
+    try:
+        main()
+    except (OSError, RuntimeError, ValueError) as exc:
+        sys.exit(f'driving-lab: {exc}')

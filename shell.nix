@@ -1,0 +1,10 @@
+{ pkgs ? import <nixpkgs> {} }:
+let python = pkgs.python3.withPackages (p: [ p.numpy p.pillow ]);
+in pkgs.mkShell {
+  packages = [ python pkgs.SDL2 pkgs.libGL ];
+  DRIVING_LAB_SHELL = "1";
+  DRIVING_LAB_PYTHON = "${python}/bin/python3";
+  DRIVING_LAB_SDL2 = "${pkgs.SDL2}/lib/libSDL2-2.0.so.0";
+  DRIVING_LAB_GL = "${pkgs.libGL}/lib/libGL.so.1";
+  LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ pkgs.SDL2 pkgs.libGL ];
+}

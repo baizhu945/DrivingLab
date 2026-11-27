@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Preserve the caller's cwd for relative asset/input/output arguments.
+here=$(cd -- "$(dirname -- "$0")" && pwd -P)
+if [[ ${DRIVING_LAB_SHELL:-} == 1 ]]; then
+  exec "$DRIVING_LAB_PYTHON" "$here/main.py" "$@"
+fi
+printf -v args '%q ' "$here/run" "$@"
+exec nix-shell "$here/shell.nix" --run "exec $args"
