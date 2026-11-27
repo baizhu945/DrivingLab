@@ -19,6 +19,15 @@ class AcParameterTests(unittest.TestCase):
     def write(self, name, text):
         (self.data / name).write_text(text)
 
+    def test_vertical_fins_retain_mounting_and_angle_dependent_areas(self):
+        self.write("suspensions.ini", "[BASIC]\nWHEELBASE=2.4\nCG_LOCATION=.4")
+        self.write("aero.ini", "[FIN_0]\nCHORD=.5\nSPAN=2\nPOSITION=.3,.4,-1\nANGLE=2\n"
+                   "CL_GAIN=.5\nLUT_AOA_CL=(-10=2|0=0|10=-2)\nLUT_AOA_CD=(0=.1|10=.3)")
+        model = vehicle_configuration(self.root)
+        fin, = model["aero_fins"]
+        self.assertEqual([fin[k] for k in ("forward_m","left_m","up_m")], [-1.,.3,.4])
+        self.assertEqual(fin["curve"], [(-12.,1.,.1),(-2.,0.,.1),(8.,-1.,.3)])
+
     def test_tie_rod_respects_length_and_mirroring(self):
         controls = {
             "STEER_LOCK": "30",

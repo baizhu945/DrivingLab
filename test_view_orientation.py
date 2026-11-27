@@ -22,14 +22,16 @@ class PartAnimationTests(unittest.TestCase):
             return struct.pack("<I", len(data)) + data
         transform = np.eye(4, dtype="<f4")
         transform[3, :3] = [7, 8, 9]
-        root = struct.pack("<I", 1) + string("frame") + struct.pack("<IB", 1, 1) + transform.tobytes()
+        root = struct.pack("<I", 1) + string("frame") + struct.pack("<IB", 2, 1) + transform.tobytes()
+        movable = struct.pack("<I", 1) + string("AC_POBJECT_000") + struct.pack("<IB", 1, 1) + transform.tobytes()
         positions = np.zeros((3, 11), dtype="<f4")
         positions[:, :3] = [[0, 0, 0], [0, 0, 1], [1, 0, 0]]
         mesh = (struct.pack("<I", 2) + string("1ROAD") + struct.pack("<IBBBBI", 0, 1, 0, 0, 0, 3)
                 + positions.tobytes() + struct.pack("<I3H", 3, 0, 1, 2) + bytes(33))
         with TemporaryDirectory() as folder:
             path = Path(folder) / "course.kn5"
-            path.write_bytes(b"sc6969" + struct.pack("<III", 5, 0, 0) + root + mesh)
+            # A numbered child of a movable object is not part of the fixed track.
+            path.write_bytes(b"sc6969" + struct.pack("<III", 5, 0, 0) + root + mesh + movable + mesh)
             for render in (True, False):
                 physics = []
                 visible, _, _ = load_kn5(path, geometry=render, physics_meshes=physics)
@@ -38,6 +40,11 @@ class PartAnimationTests(unittest.TestCase):
                 self.assertEqual(name, "1ROAD")
                 np.testing.assert_array_equal(vertices, positions[:, :3] + [7, 8, 9])
                 np.testing.assert_array_equal(faces, [[0, 1, 2]])
+            path = Path(folder) / "collider.kn5"
+            path.write_bytes(b"sc6969" + struct.pack("<III", 5, 0, 0) + mesh.replace(b"1ROAD", b"Shell"))
+            physics = []
+            load_kn5(path, geometry=False, physics_meshes=physics, car_collider=True)
+            self.assertEqual([part[0] for part in physics], ["Shell"])
 
     def test_animated_and_body_meshes_keep_separate_draw_transforms(self):
         transform = np.eye(4)

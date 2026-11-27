@@ -93,7 +93,7 @@ def moving_part(name, transform, inherited):
 
 def load_kn5(
     filename, geometry=True, textured=False, texture_dir=None, material_overrides=None, *,
-    animate=False, physics_meshes=None
+    animate=False, physics_meshes=None, car_collider=False
 ):
     """Read ordinary static KN5 meshes and node transforms; optional diffuse UV/skin."""
     r = Reader(Path(filename))
@@ -159,10 +159,11 @@ def load_kn5(
             )
         textures.clear()
 
-        def visit(parent, enabled, depth, part=None):
+        def visit(parent, enabled, depth, part=None, movable=False):
             if depth > 180:
                 raise ValueError("KN5 scene graph is too deep")
             kind, name, count = r.u32(3), r.string(), r.u32(100000)
+            movable = movable or name.upper().startswith("AC_POBJECT_")
             active = bool(r.read(1)[0]) and enabled
             if kind == 1:
                 parent = np.frombuffer(r.read(64), dtype="<f4").reshape(4, 4) @ parent
@@ -179,7 +180,8 @@ def load_kn5(
                         r.read(64)
                 n = r.u32(2000000)
                 stride = 44 if kind == 2 else 76
-                physical = physics_meshes is not None and kind == 2 and name[:1].isdigit()
+                physical = (physics_meshes is not None and kind == 2 and not movable
+                            and (active if car_collider else name[:1].isdigit()))
                 if geometry or physical:
                     raw = r.read(n * stride)
                     indices = np.frombuffer(r.read(r.u32(12000000) * 2), dtype="<u2")
@@ -245,7 +247,7 @@ def load_kn5(
             else:
                 raise ValueError(f"Unknown node type {kind}")
             for _ in range(count):
-                visit(parent, active, depth + 1, part)
+                visit(parent, active, depth + 1, part, movable)
 
         visit(np.eye(4, dtype=np.float32), True, 0)
         return meshes, nodes, info

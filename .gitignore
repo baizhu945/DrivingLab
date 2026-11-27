@@ -52,6 +52,11 @@
 !/ac_parameters.py
 !/tyre_model.py
 !/road_surface.py
+!/track_collision.py
+!/vehicle_collision.py
+!/test_track_collision.py
+!/test_vehicle_collision.py
+!/test_collision_session.py
 !/test_ac_parameters.py
 !/test_tyre_model.py
 !/test_road_surface.py

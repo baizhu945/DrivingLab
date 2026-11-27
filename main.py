@@ -17,7 +17,8 @@ from lap_timing import DeclaredPenalties, LapTiming
 from session_apps import SessionApps
 from track_rules import TrackRules
 from track import Track
-from vehicle import Vehicle
+from vehicle import GRAVITY, Vehicle
+from vehicle_collision import CollisionBody
 
 
 class Simulation:
@@ -34,6 +35,8 @@ class Simulation:
         from garage_setup import vehicle_configuration
         car_dir = args.mesh.parent if args.mesh else None
         self.vehicle = Vehicle(config=vehicle_configuration(car_dir, args.vehicle_config), dt=self.dt)
+        self.collision_body = (CollisionBody.from_car(car_dir, self.vehicle.parameters)
+                               if self.track.obstacles else None)
         self.driveline = Driveline.from_car(car_dir, self.vehicle.parameters)
         self.script_dir = None
         if car_dir and not getattr(args, "no_car_script", False) and (car_dir / "data/script.lua").is_file():
@@ -69,7 +72,9 @@ class Simulation:
             x, z = self.csv.rows[0][4:6]
         if self.args.heading is not None:
             heading = math.radians(self.args.heading)
-        self.state = SimpleNamespace(**self.vehicle.reset(x, z, heading))
+        dx, dz = self.vehicle.parameters.cg_plan_offset(heading)
+        self.state = SimpleNamespace(**self.vehicle.reset(x+dx, z+dz, heading))
+        self.state.collision_speed_mps = 0.
         if self.driveline:
             self.driveline.reset()
         self.state.lap = 0
@@ -121,7 +126,8 @@ class Simulation:
         self.vehicle.surface_grip = s.surface_grip = grip
         self.vehicle.road_gradient = s.road_gradient = gradient
         s.wheel_contact_height_m, s.wheel_contact_normal = heights, normals
-        s.position_ac_world_y_m = self.track.height_at(s.x, s.z) + self.vehicle.parameters.cg_height_m
+        p = self.vehicle.parameters
+        s.position_ac_world_y_m = self.track.height_at(s.x, s.z) + p.cg_height_m - p.cg_offset_up_m
         lookahead = max(4., min(12., 4. + .18*s.speed_kmh))
         target = (progress * self.track.length + lookahead) % self.track.length
         j = min(len(self.track.center)-1, int(np.searchsorted(self.track._cum, target, side='right'))-1)
@@ -158,7 +164,25 @@ class Simulation:
             if forces:
                 torques = tuple(a+b for a,b in zip(torques, self.car_script.wheel_torques))
             forces = dict(wheel_torques=torques)
-        s = self.state = SimpleNamespace(**self.vehicle.step(**action, **forces))
+        snapshot = self.vehicle.step(**action, **forces)
+        impact = None
+        if self.collision_body is not None:
+            impact = self.collision_body.resolve(
+                self.vehicle, last, self.track.obstacles,
+                self.track.height_at(last.x, last.z), self.dt)
+            if impact is not None:
+                # Report the contact impulse to the accelerometer over this tick.
+                # Tire load transfer on the next step uses the actual contact patch forces.
+                free = snapshot
+                snapshot = self.vehicle.snapshot()
+                angle = free["heading"] - snapshot["heading"]
+                sn, cs = math.sin(angle), math.cos(angle)
+                free_forward = free["vx_mps"]*cs - free["vy_mps"]*sn
+                free_left = free["vx_mps"]*sn + free["vy_mps"]*cs
+                snapshot["acceleration_body_x_g"] += (snapshot["vx_mps"]-free_forward) / (self.dt*GRAVITY)
+                snapshot["acceleration_body_y_g"] += (snapshot["vy_mps"]-free_left) / (self.dt*GRAVITY)
+        s = self.state = SimpleNamespace(**snapshot)
+        s.collision_speed_mps = impact if impact is not None else 0.
         if use_engine:
             s.engine_rpm = self.driveline.rpm
             s.transmission_gear = self.driveline.gear

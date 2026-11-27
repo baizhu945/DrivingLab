@@ -24,6 +24,18 @@ def vector(section, key):
     return result if result.shape == (3,) and np.all(np.isfinite(result)) else None
 
 
+def graphics_mount(basic):
+    """Column-vector transform from KN5 coordinates to the main chassis frame."""
+    mount = np.eye(4)
+    angle = math.radians(scalar(basic, "GRAPHICS_PITCH_ROTATION", 0.))
+    c, s = math.cos(angle), math.sin(angle)
+    mount[1:3, 1:3] = ((c, -s), (s, c))
+    translation = vector(basic, "GRAPHICS_OFFSET")
+    if translation is not None:
+        mount[:3, 3] = translation
+    return mount
+
+
 def wheel_joint(section, base):
     for side in ("A", "B"):
         if section.get(base + "_BODY_" + side, "").upper().startswith("HUB_"):
@@ -165,9 +177,13 @@ def sample(points, x, default=0.0):
     return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
 
 
-def axle_data(model, data, tyres, suspension):
+def compound_suffix(tyres):
     index = scalar(tyres.get("COMPOUND_DEFAULT", {}), "INDEX", 0)
-    suffix = "_" + str(int(index)) if index > 0 and index.is_integer() else ""
+    return "_" + str(int(index)) if index > 0 and index.is_integer() else ""
+
+
+def axle_data(model, data, tyres, suspension):
+    suffix = compound_suffix(tyres)
     rr = []
     for axle in ("front", "rear"):
         name = axle.upper()
@@ -284,6 +300,7 @@ def mass_properties(model, car, suspension):
     cg = sum((m * xyz for m, xyz, _ in parts), start=np.zeros(3)) / mass
     combined = fraction + cg[2] / length
     if 0 < combined < 1:
+        model["cg_offset_left_m"], model["cg_offset_up_m"], model["cg_offset_forward_m"] = map(float, cg)
         model["front_weight_fraction"] = float(combined)
         model["cg_height_m"] = max(0.0, origin_height + float(cg[1]))
     if box is not None and min(box) > 0:
@@ -325,7 +342,7 @@ def map_value(data, spec, front_height, rear_height):
 
 
 def aero_data(model, data, aero, car, suspension):
-    """Evaluate wings and aero maps at static ride height, neutral pitch/roll/yaw."""
+    """Evaluate horizontal aero at static ride height and retain vertical-fin yaw curves."""
     length = model.get("wheelbase_m")
     if not length:
         return
@@ -341,6 +358,33 @@ def aero_data(model, data, aero, car, suspension):
             if None not in (radius, base, pickup)
             else None
         )
+    fins = []
+    for name, fin in aero.items():
+        if not name.startswith("FIN_") or not name[4:].isdigit():
+            continue
+        area = scalar(fin, "CHORD", 0.0) * scalar(fin, "SPAN", 0.0)
+        position = vector(fin, "POSITION")
+        lift = lut(data, fin.get("LUT_AOA_CL"))
+        drag = lut(data, fin.get("LUT_AOA_CD"))
+        if area <= 0 or position is None or not (lift or drag):
+            continue
+        x = float(position[2]) - model.get("cg_offset_forward_m", 0.0)
+        y = float(position[0]) - model.get("cg_offset_left_m", 0.0)
+        h = float(position[1]) - model.get("cg_offset_up_m", 0.0)
+        scale_l = area * scalar(fin, "CL_GAIN", 1.0)
+        scale_d = area * scalar(fin, "CD_GAIN", 1.0)
+        if None not in heights:
+            share = fraction + x / length
+            rh = max(0.0, share * heights[0] + (1 - share) * heights[1])
+            scale_l *= sample(lut(data, fin.get("LUT_GH_CL")), rh, 1.0)
+            scale_d *= sample(lut(data, fin.get("LUT_GH_CD")), rh, 1.0)
+        incidence = scalar(fin, "ANGLE", 0.0)
+        angles = sorted({angle for angle, _ in lift + drag})
+        curve = [(angle - incidence, scale_l * sample(lift, angle), max(0.0, scale_d * sample(drag, angle)))
+                 for angle in angles]
+        fins.append(dict(forward_m=x, left_m=y, up_m=h, curve=curve))
+    if fins:
+        model["aero_fins"] = fins
     # Each wing contributes drag, downforce and its moment about the wheelbase.
     drag = front_lift = rear_lift = 0.0
     maps = []

@@ -12,6 +12,7 @@ import numpy as np
 from kn5 import load_kn5
 from csp_config import replacements, sections
 from road_surface import RoadSurface
+from track_collision import TrackObstacles
 
 
 def base_kn5(directory, preferred=None):
@@ -177,6 +178,7 @@ def _select_start(starts, spawn):
 class Track:
     def __init__(self, track_dir=None, geometry=False, spawn=None):
         self.surface = None
+        self.obstacles = TrackObstacles()
         self._height_query = None
         if track_dir is None:
             # Synthetic geometry defined analytically, independent of supplied tracks.
@@ -201,11 +203,14 @@ class Track:
                 if not math.isfinite(grip) or grip < 0:
                     raise ValueError(f"Invalid friction for {section}")
                 materials[fields["KEY"].strip().upper()] = grip
-        physical = [] if materials else None
+        # Numbered physical barriers can exist without any matching surfaces.ini entry.
+        physical = []
         self.render_mesh, nodes, self.mesh_info = _load_scene(
             models, geometry, self.root / "texture", replacements(self.root / "extension/ext_config.ini"), physical)
         if physical:
-            self.surface = RoadSurface(physical, materials)
+            self.obstacles = TrackObstacles(physical)
+            if materials:
+                self.surface = RoadSurface(physical, materials)
         with (self.root / "ai/fast_lane.ai").open("rb") as f:
             version, n, _, _ = struct.unpack("<4i", read_ai_bytes(f, 16))
             if version != 7 or not 3 <= n <= 100000:
@@ -290,7 +295,8 @@ class Track:
         grips, heights, normals, dx, dz = [], [], [], 0., 0.
         for track, forward in ((params.front_track_m, params.wheelbase_m*(1-params.front_weight_fraction)),
                                (params.rear_track_m, -params.wheelbase_m*params.front_weight_fraction)):
-            for left in (track/2, -track/2):
+            for chassis_left in (track/2, -track/2):
+                left = chassis_left - params.cg_offset_left_m
                 height, grip, sx, sz = self.road_at(state.x + sn*forward + cs*left,
                                                      state.z + cs*forward - sn*left)
                 grips.append(grip)

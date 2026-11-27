@@ -2,12 +2,14 @@
 import math
 from pathlib import Path
 import re
+import sys
 
 import numpy as np
 from lupa.lua54 import LuaError, LuaRuntime
 
 from csp_config import sections
 from garage_setup import read_ini
+from ac_parameters import compound_suffix, graphics_mount, scalar
 from kn5 import load_kn5
 
 
@@ -24,44 +26,50 @@ def ini_vector(raw, default):
     return np.array(values)
 
 
-def vehicle_shape(directory, params):
+def vehicle_shape(directory, params, *, relative_to_cg=False):
     data = directory / "data" if directory else None
     tyres = read_ini(data / "tyres.ini") if data else {}
-    suspension = read_ini(data / "suspensions.ini") if data else {}
     boxes_ini = read_ini(data / "colliders.ini") if data else {}
     car_ini = read_ini(data / "car.ini").get("BASIC", {}) if data else {}
-    tyre_sections = [tyres.get(axle, {}) for axle in ("FRONT", "REAR")]
-    radii = [float(s.get("RADIUS", .30)) for s in tyre_sections]
-    widths = [float(s.get("WIDTH", .20)) for s in tyre_sections]
-    heights = [r - float(suspension.get(axle, {}).get("BASEY", 0))
-               for r, axle in zip(radii, ("FRONT", "REAR"))]
-    ground_offset = heights[0] * params.front_weight_fraction + heights[1] * (1 - params.front_weight_fraction)
+    suffix = compound_suffix(tyres)
+    tyre_sections = [tyres.get(axle + suffix, tyres.get(axle, {})) for axle in ("FRONT", "REAR")]
+    radii = (params.front_wheel_radius_m, params.rear_wheel_radius_m)
+    widths = [scalar(s, "WIDTH", .20) for s in tyre_sections]
+    tracks = (params.front_track_m, params.rear_track_m)
+    cg = np.array([params.cg_offset_left_m, params.cg_offset_up_m, params.cg_offset_forward_m])
+    origin = cg if relative_to_cg else np.zeros(3)
+    ground_offset = params.cg_height_m - cg[1] + origin[1]
     wheels, boxes, corners = [], [], []
     for i in range(4):
         axle = i // 2
-        track = float(suspension.get(("FRONT", "REAR")[axle], {}).get("TRACK", 1.5))
-        p = np.array([track * (.5 if i % 2 == 0 else -.5), radii[axle] - ground_offset,
-                      params.wheelbase_m * ((1 if axle == 0 else 0) - params.front_weight_fraction)])
-        half = np.array([widths[axle]/2, radii[axle], radii[axle]])
-        wheels.append(dict(position=vector(p), radius=radii[axle], width=widths[axle]))
+        track = tracks[axle]
+        width = widths[axle] if widths[axle] > 0 else .20
+        p = np.array([track * (.5 if i % 2 == 0 else -.5) - origin[0], radii[axle] - ground_offset,
+                      params.wheelbase_m * ((1 if axle == 0 else 0) - params.front_weight_fraction)
+                      + cg[2] - origin[2]])
+        half = np.array([width/2, radii[axle], radii[axle]])
+        wheels.append(dict(position=vector(p), radius=radii[axle], width=width))
         corners.extend((p-half, p+half))
     for section, config in boxes_ini.items():
         if not section.startswith("COLLIDER_") or "SIZE" not in config:
             continue
-        p = ini_vector(config.get("CENTRE"), (0, 0, 0))
+        p = ini_vector(config.get("CENTRE"), (0, 0, 0)) - origin
         size = ini_vector(config["SIZE"], (0, 0, 0))
         if min(size) > 0:
             boxes.append(dict(position=vector(p), size=vector(size)))
             corners.extend((p-size/2, p+size/2))
     hull = []
     if directory and (directory / "collider.kn5").is_file():
-        meshes, _, _ = load_kn5(directory / "collider.kn5")
-        offset = ini_vector(car_ini.get("GRAPHICS_OFFSET"), (0, 0, 0))
-        pitch = math.radians(float(car_ini.get("GRAPHICS_PITCH_ROTATION", 0)))
-        c, s = math.cos(pitch), math.sin(pitch)
-        rotation = np.array([[1., 0., 0.], [0., c, s], [0., -s, c]])
-        for vertices, faces, *_ in meshes:
-            vertices = vertices @ rotation + offset
+        meshes = []
+        # A dedicated collision file can have no materials or visible meshes.
+        try:
+            load_kn5(directory / "collider.kn5", geometry=False, physics_meshes=meshes, car_collider=True)
+        except (OSError, ValueError) as error:
+            meshes.clear()
+            print(f"driving-lab: collider.kn5: {error}; using body boxes and wheel dimensions", file=sys.stderr)
+        mount = graphics_mount(car_ini)
+        for _, vertices, faces in meshes:
+            vertices = vertices @ mount[:3,:3].T + mount[:3,3] - origin
             corners.extend((vertices.min(axis=0), vertices.max(axis=0)))
             hull.append(vertices[faces])
     low, high = np.min(corners,axis=0), np.max(corners,axis=0)
@@ -207,8 +215,9 @@ class TrackRules:
     def _frame(self, state, ground):
         self._ground = ground
         self._heading = state.heading
-        self._origin[:] = (state.x, ground+self._height, state.z)
-        return dict(x=state.x, y=float(self._origin[1]), z=state.z, time=state.time_s,
+        dx, dz = self._params.cg_plan_offset(state.heading)
+        self._origin[:] = (state.x-dx, ground+self._height, state.z-dz)
+        return dict(x=float(self._origin[0]), y=float(self._origin[1]), z=float(self._origin[2]), time=state.time_s,
                     speed=state.speed_kmh, heading=state.heading, number=getattr(state,"lap",self._lap_number),
                     steering=getattr(state, "wheel_steer_rad", (0.,)*4),
                     valid=getattr(state,"is_lap_valid",True))

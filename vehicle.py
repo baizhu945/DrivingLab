@@ -23,6 +23,40 @@ def clamp(value: float, low: float, high: float) -> float:
 
 
 @dataclass(frozen=True)
+class VerticalFin:
+    """A vertical aerodynamic surface with tabulated lift and drag effective areas."""
+    forward_m: float
+    left_m: float
+    up_m: float
+    curve: tuple
+
+    @classmethod
+    def from_config(cls, spec):
+        if not isinstance(spec, Mapping):
+            raise ValueError("Expected a fin configuration object")
+        try:
+            position = tuple(float(spec[key]) for key in ("forward_m", "left_m", "up_m"))
+            curve = tuple(tuple(float(v) for v in row) for row in spec["curve"])
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError("Invalid fin position or coefficient table") from error
+        if (not all(map(math.isfinite, position)) or not curve
+                or any(len(row) != 3 or not all(map(math.isfinite, row)) or row[2] < 0
+                       for row in curve)
+                or any(a[0] >= b[0] for a, b in zip(curve, curve[1:]))):
+            raise ValueError("Invalid fin position or coefficient table")
+        return cls(*position, curve)
+
+    def forces(self, u, v, yaw_rate):
+        # Local flow at the fin includes the motion produced by body rotation.
+        u -= yaw_rate*self.left_m
+        v += yaw_rate*self.forward_m
+        speed = math.hypot(u, v)
+        lift_area, drag_area = sample(self.curve, math.degrees(math.atan2(v, u)))
+        scale = .5*AIR_DENSITY*speed
+        return -scale*(u*drag_area + v*lift_area), scale*(u*lift_area - v*drag_area)
+
+
+@dataclass(frozen=True)
 class Parameters:
     """Explicit nominal parameters; SI units unless stated otherwise."""
 
@@ -30,6 +64,10 @@ class Parameters:
     wheelbase_m: float = 2.5
     front_weight_fraction: float = 0.5
     cg_height_m: float = 0.5
+    # Combined CG relative to the native main chassis origin (AC left/up/forward axes).
+    cg_offset_left_m: float = 0.
+    cg_offset_up_m: float = 0.
+    cg_offset_forward_m: float = 0.
     yaw_inertia_kgm2: float = 1500.0
     cornering_stiffness_front_n_per_rad: float = 50000.0
     cornering_stiffness_rear_n_per_rad: float = 50000.0
@@ -82,12 +120,18 @@ class Parameters:
     rear_tyre_speed_sensitivity_s_per_m: float = 0.
     steering_curve: tuple = ()
     aero_speed_curve: tuple = ()
+    aero_fins: tuple = ()
     front_tyre_curve_x: tuple = ()
     front_tyre_curve_y: tuple = ()
     rear_tyre_curve_x: tuple = ()
     rear_tyre_curve_y: tuple = ()
     front_tyre_temp_curve: tuple = ()
     rear_tyre_temp_curve: tuple = ()
+
+    def cg_plan_offset(self, heading):
+        sn, cs = math.sin(heading), math.cos(heading)
+        return (cs*self.cg_offset_left_m + sn*self.cg_offset_forward_m,
+                -sn*self.cg_offset_left_m + cs*self.cg_offset_forward_m)
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any] | str | Path | None):
@@ -104,7 +148,11 @@ class Parameters:
                 raise ValueError("Unknown generic parameter(s): " + ", ".join(sorted(unknown)))
             values = {}
             for key, value in config.items():
-                if isinstance(getattr(cls, key), tuple):
+                if key == "aero_fins":
+                    if not isinstance(value, (list, tuple)):
+                        raise ValueError("Expected a list of fin configuration objects")
+                    values[key] = tuple(VerticalFin.from_config(spec) for spec in value)
+                elif isinstance(getattr(cls, key), tuple):
                     try:
                         values[key] = tuple(tuple(float(v) for v in row) for row in value)
                     except (ValueError, TypeError) as exc:
@@ -117,6 +165,8 @@ class Parameters:
 
     def validate(self) -> None:
         for key, value in asdict(self).items():
+            if key == "aero_fins":
+                continue  # Each fin's geometry and coefficient table were checked on input.
             if isinstance(value, tuple):
                 columns = {"steering_curve": 3, "aero_speed_curve": 4}.get(key, 2)
                 if any(len(row) != columns or not all(map(math.isfinite, row)) for row in value):
@@ -201,7 +251,7 @@ class Vehicle:
             "parameter_origin": "nominal defaults or supplied vehicle data",
             "asset_dependencies": [],
             "limitations": [
-                "Axle load transfer is quasi-static; body heave, individual suspension travel and ground collisions are omitted.",
+                "Axle load transfer is quasi-static. Body heave and individual suspension travel are not modeled.",
                 "Contact-patch forces use an approximate combined-slip law. Unspecified wheel inertia uses ideal rolling.",
                 "A lumped temperature state per tyre approximates surface heating and cooling.",
             ],
@@ -264,25 +314,35 @@ class Vehicle:
         q = .5 * AIR_DENSITY * speed**2
         grade, crossfall = self.road_gradient
         weight = p.mass_kg * GRAVITY / math.sqrt(1 + grade**2 + crossfall**2)
-        transfer = p.mass_kg * self.ax * p.cg_height_m / p.wheelbase_m
-        total_load = max(0., weight + q * (lift_front + lift_rear))
-        front_load = clamp(weight * p.front_weight_fraction + q*lift_front - transfer, 0., total_load)
-        rear_load = total_load - front_load
-        front_roll = p.front_weight_fraction if p.front_roll_fraction < 0 else p.front_roll_fraction
-        moment = p.mass_kg * self.ay * p.cg_height_m
-        left_front = clamp(front_load/2 - moment*front_roll/tracks[0], 0., front_load)
-        left_rear = clamp(rear_load/2 - moment*(1-front_roll)/tracks[1], 0., rear_load)
-        self.wheel_load_n = (left_front, front_load-left_front, left_rear, rear_load-left_rear)
         drag = .5 * AIR_DENSITY * drag_area * speed
         net_fx = -drag*self.u - weight*grade
         net_fy = -drag*self.v - weight*crossfall
         moment_z = 0.
+        # Only forces with a lever arm about the CG transfer load. Gravity and
+        # drag applied at the CG can accelerate the car without pitching it.
+        pitch_transfer = p.cg_height_m * sum(self.wheel_longitudinal_force_n)
+        roll_transfer = p.cg_height_m * sum(self.wheel_lateral_force_n)
+        for fin in p.aero_fins:
+            fx, fy = fin.forces(self.u, self.v, self.yaw_rate)
+            net_fx += fx
+            net_fy += fy
+            moment_z += fin.forward_m*fy - fin.left_m*fx
+            pitch_transfer -= fin.up_m*fx
+            roll_transfer -= fin.up_m*fy
+        total_load = max(0., weight + q * (lift_front + lift_rear))
+        front_load = clamp(weight*p.front_weight_fraction + q*lift_front - pitch_transfer/p.wheelbase_m,
+                           0., total_load)
+        rear_load = total_load - front_load
+        front_roll = p.front_weight_fraction if p.front_roll_fraction < 0 else p.front_roll_fraction
+        left_front = clamp(front_load/2 - roll_transfer*front_roll/tracks[0], 0., front_load)
+        left_rear = clamp(rear_load/2 - roll_transfer*(1-front_roll)/tracks[1], 0., rear_load)
+        self.wheel_load_n = (left_front, front_load-left_front, left_rear, rear_load-left_rear)
         contact_x, contact_y = [], []
         for i, ((sa, ca), radius, drive, load) in enumerate(zip(steer_basis, radii, drive_forces, self.wheel_load_n)):
             axle = i//2
             tyre = self.tyres[axle]
             x = p.wheelbase_m * ((1-axle) - p.front_weight_fraction)
-            y = (.5 if i%2 == 0 else -.5) * tracks[axle]
+            y = (.5 if i%2 == 0 else -.5) * tracks[axle] - p.cg_offset_left_m
             longitudinal, lateral = self.u - y*self.yaw_rate, self.v + x*self.yaw_rate
             roll = ca*longitudinal + sa*lateral
             side = -sa*longitudinal + ca*lateral
@@ -385,6 +445,8 @@ class Vehicle:
 
     def snapshot(self) -> dict[str, Any]:
         c = self._controls
+        p = self.parameters
+        dx, dz = p.cg_plan_offset(self.heading)
         return {
             "time_s": self.time_s, "Time": self.time_s,
             "x": self.x, "z": self.z, "heading": self.heading,
@@ -395,8 +457,8 @@ class Vehicle:
             "brake_pct": c["brake"] * 100, "clutch_pct": 0.0,
             "gear": c["gear"], "ready": c["enabled"], "mode": "four-wheel",
             "yaw_rate": self.yaw_rate,
-            "position_ac_world_x_m": self.x, "position_ac_world_y_m": 0.0,
-            "position_ac_world_z_m": self.z,
+            "position_ac_world_x_m": self.x-dx, "position_ac_world_y_m": p.cg_height_m-p.cg_offset_up_m,
+            "position_ac_world_z_m": self.z-dz,
             "acceleration_body_x_g": self.ax / GRAVITY,
             "acceleration_body_y_g": self.ay / GRAVITY,
             "acceleration_body_z_g": 0.0,

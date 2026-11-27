@@ -59,15 +59,18 @@ class CarScript:
                    extraA=bool(command.get("extra_a")), extraC=bool(command.get("extra_c")),
                    extraD=bool(command.get("extra_d")))
         physics = dict(dt=dt, gas=gas, brake=brake, gear=gear,
-                       localVelocity=vec(state.vy_mps, 0, state.vx_mps),
+                       # The physics API reports velocity at the chassis origin.
+                       localVelocity=vec(state.vy_mps - state.yaw_rate*p.cg_offset_forward_m, 0,
+                                         state.vx_mps + state.yaw_rate*p.cg_offset_left_m),
                        localAngularVelocity=vec(0, state.yaw_rate, 0),
                        gForces=vec(state.acceleration_body_y_g, 0, state.acceleration_body_x_g),
-                       position=vec(state.x, state.position_ac_world_y_m, state.z), look=vec(sn, 0, cs),
+                       position=vec(state.position_ac_world_x_m, state.position_ac_world_y_m,
+                                    state.position_ac_world_z_m), look=vec(sn, 0, cs),
                        side=vec(cs, 0, -sn), up=vec(0, 1, 0))
         wheels = {}
         for i, radius in enumerate(self.radii):
             front = i < 2
-            lateral = self.tracks[i // 2] * (.5 if i % 2 == 0 else -.5)
+            lateral = self.tracks[i // 2] * (.5 if i % 2 == 0 else -.5) - p.cg_offset_left_m
             longitudinal = p.wheelbase_m * ((1 if front else 0) - p.front_weight_fraction)
             # The snapshot contains the contact forces and wheel axes from the same solver step.
             angle = state.wheel_steer_rad[i]

@@ -12,6 +12,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from garage_setup import read_ini
+from ac_parameters import graphics_mount
 from lap_timing import lap_text
 
 
@@ -424,6 +425,14 @@ class View:
         car_mesh = getattr(sim, "car_mesh", None)
         self.has_body = bool(car_mesh)
         self.cockpit_eye, self.cockpit_pitch = cockpit_pose(sim.args.mesh, car_mesh)
+        self.model_mount = None
+        if sim.args.mesh:
+            data = Path(sim.args.mesh).parent / "data"
+            basic = read_ini(data / "car.ini").get("BASIC", {})
+            if "GRAPHICS_OFFSET" in basic and (data / "suspensions.ini").is_file() and (data / "tyres.ini").is_file():
+                p = sim.vehicle.parameters
+                self.model_mount = graphics_mount(basic)
+                self.model_mount[:3, 3] -= (p.cg_offset_left_m, p.cg_offset_up_m, p.cg_offset_forward_m)
         self.car = Geometry(
             g, car_mesh if car_mesh else heading_marker(), self.textures
         )
@@ -468,7 +477,11 @@ class View:
             if hasattr(self.sim.track, "height_at")
             else 0.0
         )
-        body = body_transform(state, ground, self.car.min_y)
+        if getattr(self, "model_mount", None) is None:
+            body = body_transform(state, ground, self.car.min_y)
+        else:
+            # Mount the visual shell and driver eye relative to the same CG as its collider.
+            body = body_transform(state, ground, .015 - self.sim.vehicle.parameters.cg_height_m) @ self.model_mount
         g.MatrixMode(0x1701)
         g.LoadIdentity()
         if camera == "map":

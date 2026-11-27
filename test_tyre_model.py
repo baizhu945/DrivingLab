@@ -90,3 +90,30 @@ class ContactTests(unittest.TestCase):
         state = sim.step(0., 0., 0.)
         self.assertAlmostEqual(state["acceleration_body_x_g"], -.1/math.sqrt(1.01), places=6)
         self.assertLess(state["vx_mps"], 0.)
+
+    def test_forces_at_the_cg_do_not_transfer_wheel_load(self):
+        sim = Vehicle({"friction_coefficient": 0., "drag_area_m2": 2.})
+        sim.u = 20.
+        sim.road_gradient = (.08, .05)
+        state = sim.step(0., 0., 0.)
+        self.assertLess(state["acceleration_body_x_g"], 0.)
+        load = sum(state["wheel_load_n"]) / 4.
+        for value in state["wheel_load_n"]:
+            self.assertAlmostEqual(value, load)
+
+    def test_tail_fin_reacts_to_local_flow_and_generates_yaw_moment(self):
+        spec = {"forward_m": -1.5, "left_m": 0., "up_m": .2,
+                "curve": [[-90., 2., .05], [0., 0., .05], [90., -2., .05]]}
+        sim = Vehicle({"aero_fins": [spec], "friction_coefficient": 0., "drag_area_m2": 0.})
+        fin, = sim.parameters.aero_fins
+        fx, fy = fin.forces(18., 2., 0.)
+        self.assertLess(fy, 0.)
+        self.assertLess(fx*18 + fy*2, 0.)  # The lift part does not add kinetic energy.
+        sim.u = 18.
+        sim.yaw_rate = 1.
+        before = sim.yaw_rate
+        state = sim.step(0., 0., 0.)
+        self.assertLess(state["yaw_rate"], before)
+        self.assertGreater(state["acceleration_body_y_g"], 0.)
+        with self.assertRaises(ValueError):
+            Vehicle({"aero_fins": [dict(spec, curve=[[0., float("nan"), .1]])]})
