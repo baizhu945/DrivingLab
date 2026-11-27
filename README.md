@@ -93,6 +93,8 @@
 
 脚本、CSV 回放、无窗口运行和显式指定模型路径的命令会直接启动。可以继续用 `--mesh` 和 `--track-dir` 指定模型。`--csv` 接受含 `Time`（秒）、`steering_angle_deg`（左正）、`throttle_pct` 和 `brake_pct`（0–100）的文件。可选列 `extra_a`、`extra_c`、`extra_d` 用 0 或 1 表示模组开关状态，适用于需要启动握手的车辆。Python 或外部控制器也能发送这三个字段，并从观测的 `script_events` 读取脚本广播。第三方遥测录制由外部插件提供。详见 `driving-lab --help`。
 
+使用 `--spawn recorded` 时，CSV 中的 `position_ac_world_x_m`、`position_ac_world_z_m` 对应 AC 遥测的车模原点。程序会结合 `GRAPHICS_OFFSET`、道路坡度和车头方向换算起始位置。车辆脚本的 `ac.accessCarPhysics().position` 和赛道发车节点使用底盘原点。控制器观测同时提供 `chassis_world_m`，顺序为世界 X、Y、Z。测试会响应 Extra 开关边沿的车辆模组时，可以先在制动状态下切换，再用 `script_events` 核对模组实际回报的模式。
+
 ## 安装外部 Lua 插件
 
 在赛前启动器的 **插件** 页打开插件目录，把每个插件的完整文件夹放进 `~/.local/share/driving-lab/apps/lua/`，目录结构例如：

@@ -110,7 +110,7 @@ class TrackRules:
         self._run = None
         self._params = vehicle_parameters
         self._origin = np.zeros(3)
-        self._heading = 0.
+        self._axes = np.eye(3)
         self._height = 0.
         self._started = False
         self._ground = 0.
@@ -161,10 +161,8 @@ class TrackRules:
         if not len(self._a) or not all(isinstance(v, (int, float)) and math.isfinite(v)
                                        for v in (x, y, z, dx, dy, dz, length)) or length <= 0:
             return -1.
-        x,y,z = np.array([x,y,z]) - self._origin
-        sn, cs = math.sin(self._heading), math.cos(self._heading)
-        origin = np.array([cs*x-sn*z, y, sn*x+cs*z])
-        direction = np.array([cs*dx-sn*dz,dy,sn*dx+cs*dz])
+        origin = self._axes @ (np.array((x,y,z)) - self._origin)
+        direction = self._axes @ (dx,dy,dz)
         end = origin + direction*length
         if np.any(np.minimum(origin,end)>self._high) or np.any(np.maximum(origin,end)<self._low):
             return -1.
@@ -214,10 +212,14 @@ class TrackRules:
 
     def _frame(self, state, ground):
         self._ground = ground
-        self._heading = state.heading
+        sn, cs = math.sin(state.heading), math.cos(state.heading)
+        self._axes[:] = getattr(state, "chassis_axes", ((cs,0,-sn), (0,1,0), (sn,0,cs)))
         dx, dz = self._params.cg_plan_offset(state.heading)
-        self._origin[:] = (state.x-dx, ground+self._height, state.z-dz)
-        return dict(x=float(self._origin[0]), y=float(self._origin[1]), z=float(self._origin[2]), time=state.time_s,
+        self._origin[:] = getattr(state, "chassis_world_m", (state.x-dx, ground+self._height, state.z-dz))
+        visual = [getattr(state, f"position_ac_world_{axis}_m", fallback)
+                  for axis, fallback in zip("xyz", self._origin)]
+        return dict(position=vector(visual), chassis=vector(self._origin), time=state.time_s,
+                    side=vector(self._axes[0]), up=vector(self._axes[1]), look=vector(self._axes[2]),
                     speed=state.speed_kmh, heading=state.heading, number=getattr(state,"lap",self._lap_number),
                     steering=getattr(state, "wheel_steer_rad", (0.,)*4),
                     valid=getattr(state,"is_lap_valid",True))

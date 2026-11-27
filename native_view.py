@@ -12,7 +12,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from garage_setup import read_ini
-from ac_parameters import graphics_mount
+from ac_parameters import graphics_mount, road_rotation
 from lap_timing import lap_text
 from kn5 import SurfaceMaterial
 from driver_rig import DriverRig
@@ -419,15 +419,10 @@ def cockpit_fov(root):
 
 def body_transform(state, ground, mesh_min_y):
     """Rigid pose tangent to the road below the vehicle; +X left, +Y up, +Z forward."""
-    grade, crossfall = getattr(state, "road_gradient", (0., 0.))
-    sn, cs = math.sin(state.heading), math.cos(state.heading)
-    yaw = np.array([[cs, 0., sn], [0., 1., 0.], [-sn, 0., cs]])
-    up = np.array([-crossfall, 1., -grade]) / math.sqrt(1 + grade**2 + crossfall**2)
-    ahead = np.array([0., grade, 1.]) / math.hypot(1., grade)
     pose = np.eye(4)
-    pose[:3, :3] = yaw @ np.column_stack((np.cross(up, ahead), up, ahead))
+    pose[:3, :3] = road_rotation(state.heading, getattr(state, "road_gradient", (0., 0.)))
     # Preserve CG plan position and lift the mesh bottom 15 mm normal to the surface.
-    pose[:3, 3] = [state.x, ground + (.015 - mesh_min_y) / up[1], state.z]
+    pose[:3, 3] = [state.x, ground + (.015 - mesh_min_y) / pose[1, 1], state.z]
     return pose
 
 

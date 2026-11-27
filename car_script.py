@@ -79,15 +79,17 @@ class CarScript:
                    isInPit=in_pit, speedKmh=state.speed_kmh, wheels=public_wheels(state),
                    extraA=bool(command.get("extra_a")), extraC=bool(command.get("extra_c")),
                    extraD=bool(command.get("extra_d")))
+        position = (state.position_ac_world_x_m, state.position_ac_world_y_m, state.position_ac_world_z_m)
+        axes = getattr(state, "chassis_axes", ((cs, 0, -sn), (0, 1, 0), (sn, 0, cs)))
+        car.update(position=vec(*position), side=vec(*axes[0]), up=vec(*axes[1]), look=vec(*axes[2]))
         physics = dict(dt=dt, gas=gas, brake=brake, gear=gear,
                        # The physics API reports velocity at the chassis origin.
                        localVelocity=vec(state.vy_mps - state.yaw_rate*p.cg_offset_forward_m, 0,
                                          state.vx_mps + state.yaw_rate*p.cg_offset_left_m),
                        localAngularVelocity=vec(0, state.yaw_rate, 0),
                        gForces=vec(state.acceleration_body_y_g, 0, state.acceleration_body_x_g),
-                       position=vec(state.position_ac_world_x_m, state.position_ac_world_y_m,
-                                    state.position_ac_world_z_m), look=vec(sn, 0, cs),
-                       side=vec(cs, 0, -sn), up=vec(0, 1, 0))
+                       position=vec(*getattr(state, "chassis_world_m", position)),
+                       side=vec(*axes[0]), up=vec(*axes[1]), look=vec(*axes[2]))
         wheels = {}
         for i, radius in enumerate(self.radii):
             front = i < 2

@@ -2,12 +2,13 @@
 local car_id, track_id, geometry, raycast = ...
 local function vec(x,y,z) return {x=x or 0,y=y or 0,z=z or 0} end
 local car = {index=0, wheels={}, position=vec(), look=vec(0,0,1), side=vec(1,0,0),
-             up=vec(0,1,0), transform={}, isLapValid=true, isLastLapValid=true, lapCount=0,
+             up=vec(0,1,0), transform={position=vec()}, isLapValid=true, isLastLapValid=true, lapCount=0,
              previousLapTimeMs=0, timestamp=0, speedKmh=0,
              aabbSize=geometry.size, aabbCenter=geometry.center}
 local function to_world(p)
-  return vec(car.position.x + p.x*car.side.x + p.z*car.look.x, car.position.y+p.y,
-             car.position.z + p.x*car.side.z + p.z*car.look.z)
+  local o,s,u,f=car.transform.position,car.side,car.up,car.look
+  return vec(o.x+p.x*s.x+p.y*u.x+p.z*f.x, o.y+p.x*s.y+p.y*u.y+p.z*f.y,
+             o.z+p.x*s.z+p.y*u.z+p.z*f.z)
 end
 function car.transform:transformPoint(p) return to_world(p) end
 local sim = {isReplayActive=false,isPaused=false,isInMainMenu=false}
@@ -153,15 +154,16 @@ local function dispatch(op,frame,dt)
     return changes
   end
   if frame then
-    car.position,car.timestamp,car.speedKmh=vec(frame.x,frame.y,frame.z),frame.time*1000,frame.speed
-    local sn,cs=math.sin(frame.heading),math.cos(frame.heading)
-    car.look,car.side=vec(sn,0,cs),vec(cs,0,-sn)
+    car.position,car.timestamp,car.speedKmh=frame.position,frame.time*1000,frame.speed
+    car.transform.position=frame.chassis
+    car.look,car.side,car.up=frame.look,frame.side,frame.up
     car.lapCount=frame.number
     car.isLapValid=frame.valid
     if op=='lap' then car.previousLapTimeMs=frame.raw;car.isLastLapValid=frame.valid end
     for i,w in ipairs(geometry.wheels) do
-      local angle=frame.heading+frame.steering[i]
-      car.wheels[i-1]={position=to_world(w.position),look=vec(math.sin(angle),0,math.cos(angle)),
+      local sn,cs=math.sin(frame.steering[i]),math.cos(frame.steering[i])
+      local s,f=car.side,car.look
+      car.wheels[i-1]={position=to_world(w.position),look=vec(cs*f.x+sn*s.x,cs*f.y+sn*s.y,cs*f.z+sn*s.z),
                        tyreRadius=w.radius,tyreWidth=w.width}
     end
   end

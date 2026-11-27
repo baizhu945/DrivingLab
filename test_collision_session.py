@@ -58,6 +58,42 @@ class CollisionSessionTests(unittest.TestCase):
                 difference = [a["position"][axis] - b["position"][axis] for axis in "xyz"]
                 np.testing.assert_allclose(difference,offset)
 
+    def test_recorded_model_origin_and_grid_chassis_are_distinct_on_banked_road(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        data = root/"data"
+        data.mkdir()
+        (data/"car.ini").write_text("[BASIC]\nGRAPHICS_OFFSET=0.15,-0.2,0.35\n")
+        (data/"script.lua").write_text("""
+            function script.update(dt)
+              local p, c = ac.accessCarPhysics().position, ac.getCar(0).position
+              ac.broadcastSharedEvent('origins', {px=p.x, py=p.y, pz=p.z, x=c.x, y=c.y, z=c.z})
+            end
+        """)
+        track = Track()
+        track.road_at = lambda x,z,with_sound=False: (0.1*x-.2*z, 1., .1, -.2) + (("",) if with_sound else ())
+        args = SimpleNamespace(hz=100, track_dir=None, mesh=root/"car.kn5", vehicle_config={
+            "cg_offset_forward_m": .18, "cg_offset_up_m": .07}, csv=None, headless=True,
+            controller=None, external=None, seconds=1., heading=47., spawn="grid", library_root=root/"library")
+        with patch("main.Track", return_value=track):
+            grid = Simulation(args)
+            self.addCleanup(grid.close)
+            grid.step(dict(steer_deg=0., throttle=0., brake=1.))
+            sample = grid.car_script.events["origins"]
+            visual = np.array([sample[k] for k in "xyz"])
+            chassis = np.array([sample["p"+k] for k in "xyz"])
+            rotation = np.array(grid.state.chassis_axes).T
+            np.testing.assert_allclose(visual-chassis, rotation @ [.15,-.2,.35], atol=1e-8)
+            np.testing.assert_allclose(grid.chassis_at_recorded(visual[0], visual[2], grid.state.heading),
+                                       chassis[[0,2]], atol=1e-8)
+            path = root/"controls.csv"
+            path.write_text("Time,steering_angle_deg,throttle_pct,brake_pct,position_ac_world_x_m,"
+                            "position_ac_world_z_m,speed_kmh\n0,0,0,100,8,-13,0\n1,0,0,100,8,-13,0\n")
+            args.spawn, args.csv = "recorded", path
+            recorded = Simulation(args)
+            self.addCleanup(recorded.close)
+            np.testing.assert_allclose([recorded.state.position_ac_world_x_m, recorded.state.position_ac_world_z_m],
+                                       [8,-13], atol=1e-8)
+
     def test_script_receives_velocity_at_the_chassis_reference(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (root / "data").mkdir()

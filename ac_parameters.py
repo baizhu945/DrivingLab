@@ -24,6 +24,16 @@ def vector(section, key):
     return result if result.shape == (3,) and np.all(np.isfinite(result)) else None
 
 
+def road_rotation(heading, gradient):
+    """Columns are chassis left, up and forward on the local road plane."""
+    grade, crossfall = gradient
+    sn, cs = math.sin(heading), math.cos(heading)
+    yaw = np.array(((cs, 0., sn), (0., 1., 0.), (-sn, 0., cs)))
+    up = np.array((-crossfall, 1., -grade)) / math.sqrt(1 + grade**2 + crossfall**2)
+    forward = np.array((0., grade, 1.)) / math.hypot(1., grade)
+    return yaw @ np.column_stack((np.cross(up, forward), up, forward))
+
+
 def graphics_mount(basic):
     """Column-vector transform from KN5 coordinates to the main chassis frame."""
     mount = np.eye(4)
@@ -193,6 +203,9 @@ def compound_suffix(tyres):
 def axle_data(model, data, tyres, suspension):
     suffix = compound_suffix(tyres)
     rr = []
+    temp_ratio = scalar(tyres.get("_EXTENSION", {}), "PRACTICAL_TEMP_RATIO")
+    if temp_ratio is not None and 0 <= temp_ratio <= 1:
+        model["tyre_surface_grip_temperature_fraction"] = temp_ratio
     for axle in ("front", "rear"):
         name = axle.upper()
         tyre = tyres.get(name + suffix, tyres.get(name, {}))
@@ -211,13 +224,23 @@ def axle_data(model, data, tyres, suspension):
             "tyre_cold_pressure_psi": scalar(tyre, "PRESSURE_STATIC"),
             "tyre_ideal_pressure_psi": scalar(tyre, "PRESSURE_IDEAL"),
             "tyre_pressure_loss_per_psi": scalar(tyre, "PRESSURE_D_GAIN"),
+            "pressure_rolling_coefficient_per_psi": scalar(tyre, "PRESSURE_RR_GAIN", 0.) / 1000,
             "tyre_speed_sensitivity_s_per_m": scalar(tyre, "SPEED_SENSITIVITY"),
             "tyre_rate_n_per_m": scalar(tyre, "RATE"),
             "tyre_pressure_spring_gain": scalar(tyre, "PRESSURE_SPRING_GAIN"),
             "tyre_cx_mult": scalar(tyre, "CX_MULT"),
+            "tyre_dropoff_gain": scalar(tyre, "DROPOFF_FACTOR_0"),
+            "tyre_dropoff_exponent": scalar(tyre, "DROPOFF_FACTOR_1"),
+            "tyre_flex_gain": scalar(tyre, "FLEX_GAIN"),
+            "tyre_combined_exponent": scalar(tyre, "COMBINED_FACTOR"),
+            "tyre_combined_brake_mult": scalar(tyre, "COMBINED_FACTOR_BRAKE_MULT"),
+            "tyre_pressure_flex_gain": scalar(tyre, "PRESSURE_FLEX_GAIN"),
             "tyre_aligning_scale": scalar(tyre, "SAT_MULT"),
             "tyre_radius_growth_m_per_rad_s": scalar(tyre, "RADIUS_ANGULAR_K", 0.) / 1000,
         }
+        falloff_speed = scalar(tyre, "FALLOFF_SPEED")
+        if falloff_speed is not None and falloff_speed >= 0:
+            model[axle+"_tyre_falloff_speed"] = falloff_speed
         for field, val in values.items():
             if (
                 val is not None
@@ -226,6 +249,8 @@ def axle_data(model, data, tyres, suspension):
             ):
                 model[axle + "_" + field] = val
         for field, section, key in (
+            ("tyre_combined_shape", tyre, "COMBINED_FACTOR_1"),
+            ("tyre_combined_load_gain", tyre, "COMBINED_FACTOR_LOAD_K"),
             ("static_camber_deg", wheel, "STATIC_CAMBER"),
             ("tyre_camber_gain", tyre, "CAMBER_GAIN"),
             ("tyre_brake_dx_mod", tyre, "BRAKE_DX_MOD"),

@@ -113,6 +113,25 @@ class Parameters:
     rear_tyre_relaxation_m: float = 0.
     front_tyre_falloff: float = 1.
     rear_tyre_falloff: float = 1.
+    front_tyre_falloff_speed: float = -1.
+    rear_tyre_falloff_speed: float = -1.
+    front_tyre_dropoff_gain: float = 0.
+    rear_tyre_dropoff_gain: float = 0.
+    front_tyre_dropoff_exponent: float = 1.
+    rear_tyre_dropoff_exponent: float = 1.
+    front_tyre_flex_gain: float = 0.
+    rear_tyre_flex_gain: float = 0.
+    front_tyre_pressure_flex_gain: float = 0.
+    rear_tyre_pressure_flex_gain: float = 0.
+    front_tyre_combined_exponent: float = 2.
+    rear_tyre_combined_exponent: float = 2.
+    front_tyre_combined_shape: float = 0.
+    rear_tyre_combined_shape: float = 0.
+    front_tyre_combined_brake_mult: float = 1.
+    rear_tyre_combined_brake_mult: float = 1.
+    front_tyre_combined_load_gain: float = 0.
+    rear_tyre_combined_load_gain: float = 0.
+    tyre_surface_grip_temperature_fraction: float = .25
     front_tyre_cold_pressure_psi: float = 0.
     rear_tyre_cold_pressure_psi: float = 0.
     front_tyre_ideal_pressure_psi: float = 0.
@@ -131,6 +150,8 @@ class Parameters:
     rear_tyre_surface_rolling_heat: float = 0.
     front_tyre_cool_factor: float = 1.
     rear_tyre_cool_factor: float = 1.
+    front_pressure_rolling_coefficient_per_psi: float = 0.
+    rear_pressure_rolling_coefficient_per_psi: float = 0.
     front_rolling_speed_factor: float = 0.
     rear_rolling_speed_factor: float = 0.
     front_tyre_aligning_scale: float = 0.
@@ -232,14 +253,23 @@ class Parameters:
                 raise ValueError(f"{key} must be non-negative")
         if self.front_roll_fraction != -1 and not 0 <= self.front_roll_fraction <= 1:
             raise ValueError("Expected front roll fraction in [0, 1], or -1 for static distribution")
+        if not 0 <= self.tyre_surface_grip_temperature_fraction <= 1:
+            raise ValueError("Expected surface temperature fraction in [0, 1]")
         for axle in ("front", "rear"):
+            falloff = getattr(self, f"{axle}_tyre_falloff_speed")
+            if falloff < 0 and falloff != -1:
+                raise ValueError("Tyre falloff speed must be nonnegative or unset")
+            if min(getattr(self, f"{axle}_tyre_combined_exponent"),
+                   getattr(self, f"{axle}_tyre_combined_brake_mult")) <= 0:
+                raise ValueError("Combined-slip exponents and multipliers must be positive")
             if abs(getattr(self, f"{axle}_static_camber_deg")) >= 90 or getattr(self, f"{axle}_tyre_brake_dx_mod") <= -1:
                 raise ValueError("Invalid static camber or braking grip")
             for key in ("tyre_cx_mult", "track_m", "wheel_radius_m", "tyre_load_exp_x", "tyre_load_exp_y"):
                 if getattr(self, f"{axle}_{key}") <= 0:
                     raise ValueError(f"{axle}_{key} must be positive")
-            for key in ("tyre_aligning_scale", "tyre_tread_area_m2", "tyre_friction_heat", "tyre_core_rolling_heat",
-                        "tyre_surface_rolling_heat", "tyre_cool_factor", "rolling_speed_factor", "wheel_inertia_kgm2", "tyre_reference_load_n", "tyre_mu_x", "tyre_mu_y",
+            for key in ("tyre_dropoff_gain", "tyre_flex_gain", "tyre_pressure_flex_gain", "tyre_dropoff_exponent",
+                        "tyre_aligning_scale", "tyre_tread_area_m2", "tyre_friction_heat", "tyre_core_rolling_heat",
+                        "pressure_rolling_coefficient_per_psi", "tyre_surface_rolling_heat", "tyre_cool_factor", "rolling_speed_factor", "wheel_inertia_kgm2", "tyre_reference_load_n", "tyre_mu_x", "tyre_mu_y",
                         "tyre_rate_n_per_m", "tyre_pressure_spring_gain", "tyre_radius_growth_m_per_rad_s",
                         "tyre_peak_angle_deg", "tyre_relaxation_m", "tyre_cold_pressure_psi",
                         "tyre_ideal_pressure_psi", "tyre_pressure_loss_per_psi", "tyre_speed_sensitivity_s_per_m"):
@@ -407,12 +437,19 @@ class Vehicle:
             temperature = self.tyre_temperatures_c[i]
             pressure = tyre.pressure(temperature, self.ambient_temperature_c)
             self.wheel_pressure_psi[i] = pressure
-            cap_x, cap_y = tyre.capacities(load, temperature, self.track_grip*self.surface_grip[i],
-                                           speed=speed, pressure=pressure)
+            old_spin = self.wheel_angular_speed_rad_s[i]
+            growth = tyre.radius_growth * abs(old_spin)
+            free_radius = radius + growth
+            slip_speed = math.hypot(old_spin*free_radius - roll, side)
+            grip_temp = temperature + p.tyre_surface_grip_temperature_fraction * (
+                self.tyre_surface_temperatures_c[i] - temperature)
+            cap_x, cap_y = tyre.capacities(load, grip_temp, self.track_grip*self.surface_grip[i],
+                                           speed=slip_speed, pressure=pressure)
+            peak_tangent = tyre.peak_tangent(load, pressure)
             # Regularize slip at walking speed. The transient compliance includes
             # the yaw inertia seen at the contact and remains stable at standstill.
             lever = x*ca + y*sa
-            stiffness = (3*cap_y/math.tan(tyre.peak_angle) if tyre.peak_angle else tyre.stiffness)
+            stiffness = 3*cap_y/peak_tangent if peak_tangent else tyre.stiffness
             low_speed = max(.5, 4*h*stiffness*(1/p.mass_kg + lever**2/p.yaw_inertia_kgm2))
             slip = -math.atan2(side, max(abs(roll), low_speed))
             if tyre.relaxation > 0:
@@ -423,23 +460,25 @@ class Vehicle:
             camber = self.wheel_camber_rad[i] * (1 if i % 2 == 0 else -1)
             tangent = math.tan(slip) + tyre.camber_gain * math.sin(camber) * min(1., abs(roll))
             bias = p.brake_front_fraction if axle == 0 else 1-p.brake_front_fraction
-            old_spin = self.wheel_angular_speed_rad_s[i]
-            # The free rolling radius can grow with wheel speed. The loaded radius
-            # is a separate contact-height measurement; it is not the rolling lever.
-            free_radius = radius + tyre.radius_growth * abs(old_spin)
+            # The circumference determines tread speed and slip. Radial deflection
+            # shortens the lever through which the same patch force spins the hub.
             self.wheel_rolling_radius_m[i] = free_radius
-            self.wheel_loaded_radius_m[i] = tyre.loaded_radius(radius, load, pressure)
+            loaded_radius = tyre.loaded_radius(radius, load, pressure)
+            self.wheel_loaded_radius_m[i] = loaded_radius
+            arm = loaded_radius + growth
             drive *= radius / free_radius
-            rolling_loss = load * (p.rolling_resistance_coefficient + tyre.rolling_speed_factor * roll**2)
-            resistance = (.5 * p.brake_force_n * brake * bias * radius/free_radius
-                          + rolling_loss)
-            fx, fy, spin = tyre.contact(old_spin, roll, free_radius, drive, resistance, cap_x, cap_y, tangent, h)
+            pressure_loss = max(0., tyre.ideal_pressure-pressure) if tyre.cold_pressure else 0.
+            rolling_loss = load * (p.rolling_resistance_coefficient + tyre.rolling_speed_factor * roll**2
+                                   + tyre.pressure_rolling_coefficient_per_psi * pressure_loss)
+            resistance = (.5 * p.brake_force_n * brake * bias * radius + rolling_loss*arm) / free_radius
+            fx, fy, spin = tyre.contact(old_spin, roll, free_radius, drive, resistance,
+                                       cap_x, cap_y, tangent, h, arm=arm, peak_tangent=peak_tangent, load=load)
             radius = free_radius
             self.wheel_angular_speed_rad_s[i] = spin
             self.wheel_rotation_rad[i] += .5 * (old_spin + spin) * h
             self.wheel_slip_ratio[i] = (spin*radius-roll)/max(abs(roll), 1.)
             self.wheel_normalized_slip[i] = (math.hypot(self.wheel_slip_ratio[i]*tyre.cx_mult,
-                                                        tangent)*tyre.inverse_peak if tyre.inverse_peak else 0.)
+                                                        tangent)/peak_tangent if peak_tangent else 0.)
             aligning = tyre.aligning_torque(fy, roll, self.radii[i], self.wheel_loaded_radius_m[i],
                                              self.wheel_normalized_slip[i])
             self.wheel_aligning_torque_nm[i] = aligning

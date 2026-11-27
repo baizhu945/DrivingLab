@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from ac_parameters import graphics_mount, road_rotation
 from content_library import ContentLibrary
 from driveline import Driveline
 from controls import CSVDriver, ExternalDriver, PythonDriver
@@ -42,8 +43,12 @@ class Simulation:
                 args.mesh, textured=True, texture_dir=layers, animate=True, node_parts=self.car_node_parts)
             if not self.car_mesh:
                 raise ValueError(f"车辆模型中没有可绘制的静态网格：{args.mesh.name}")
-        from garage_setup import vehicle_configuration
+        from garage_setup import read_ini, vehicle_configuration
         self.vehicle = Vehicle(config=vehicle_configuration(car_dir, args.vehicle_config), dt=self.dt)
+        p = self.vehicle.parameters
+        self.chassis_cg = np.array((p.cg_offset_left_m, p.cg_offset_up_m, p.cg_offset_forward_m))
+        basic = read_ini(car_dir / "data/car.ini").get("BASIC", {}) if car_dir else {}
+        self.graphics_offset = graphics_mount(basic)[:3, 3]
         self.collision_body = (CollisionBody.from_car(car_dir, self.vehicle.parameters)
                                if self.track.obstacles else None)
         self.driveline = Driveline.from_car(car_dir, self.vehicle.parameters)
@@ -66,6 +71,26 @@ class Simulation:
         self.driver = self.apps = self.timing = None
         self.reset()
 
+    def _spawn_frame(self, x, z, heading, offset):
+        # On a bank or grade, the height of the reference point changes its plan offset.
+        target = np.array((x, z))
+        cg = target
+        for _ in range(3):
+            pose = SimpleNamespace(x=cg[0], z=cg[1], heading=heading)
+            gradient = self.track.wheel_contacts(pose, self.vehicle.parameters)[1]
+            rotation = road_rotation(heading, gradient)
+            new_cg = target - (rotation @ offset)[[0, 2]]
+            if np.max(np.abs(new_cg - cg)) < 1e-7:
+                break
+            cg = new_cg
+        return new_cg, rotation
+
+    def chassis_at_recorded(self, x, z, heading):
+        """Convert a recorded AC model origin to the chassis position of a grid marker."""
+        _, rotation = self._spawn_frame(x, z, heading, self.graphics_offset - self.chassis_cg)
+        offset = rotation @ self.graphics_offset
+        return x - offset[0], z - offset[2]
+
     def reset(self):
         self.close()
         if self.args.controller:
@@ -82,8 +107,9 @@ class Simulation:
             x, z = self.csv.rows[0][4:6]
         if self.args.heading is not None:
             heading = math.radians(self.args.heading)
-        dx, dz = self.vehicle.parameters.cg_plan_offset(heading)
-        self.state = SimpleNamespace(**self.vehicle.reset(x+dx, z+dz, heading))
+        offset = self.graphics_offset if self.args.spawn == "recorded" else np.zeros(3)
+        cg, _ = self._spawn_frame(x, z, heading, offset - self.chassis_cg)
+        self.state = SimpleNamespace(**self.vehicle.reset(*cg, heading))
         self.state.collision_speed_mps = 0.
         if self.driveline:
             self.driveline.reset()
@@ -138,7 +164,15 @@ class Simulation:
         self.vehicle.road_gradient = s.road_gradient = gradient
         s.wheel_contact_height_m, s.wheel_contact_normal = heights, normals
         p = self.vehicle.parameters
-        s.position_ac_world_y_m = self.track.height_at(s.x, s.z) + p.cg_height_m - p.cg_offset_up_m
+        rotation = road_rotation(s.heading, gradient)
+        height = self.track.height_at(s.x, s.z) + p.cg_height_m / rotation[1, 1]
+        chassis = np.array((s.x, height, s.z)) - rotation @ self.chassis_cg
+        s.chassis_world_m = tuple(map(float, chassis))
+        s.chassis_axes = tuple(tuple(map(float, axis)) for axis in rotation.T)
+        # CSP car.position is the origin of the visual model. The physics transform,
+        # grid marker and body-local suspension geometry refer to the main chassis.
+        s.position_ac_world_x_m, s.position_ac_world_y_m, s.position_ac_world_z_m = map(
+            float, chassis + rotation @ self.graphics_offset)
         lookahead = max(4., min(12., 4. + .18*s.speed_kmh))
         target = (progress * self.track.length + lookahead) % self.track.length
         j = min(len(self.track.center)-1, int(np.searchsorted(self.track._cum, target, side='right'))-1)

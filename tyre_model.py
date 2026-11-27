@@ -59,7 +59,17 @@ class AxleTyre:
     surface_rolling_heat: float
     cooling: float
     rolling_speed_factor: float
+    pressure_rolling_coefficient_per_psi: float
     aligning_scale: float
+    falloff_speed: float
+    dropoff_gain: float
+    dropoff_exponent: float
+    flex_gain: float
+    pressure_flex_gain: float
+    combined_exponent: float
+    combined_shape: float
+    combined_brake_mult: float
+    combined_load_gain: float
 
     @classmethod
     def from_parameters(cls, p, axle, nominal_load):
@@ -81,7 +91,10 @@ class AxleTyre:
                    1/math.tan(peak) if peak else 0., get("tyre_tread_area_m2"),
                    get("tyre_friction_heat"), get("tyre_core_rolling_heat"),
                    get("tyre_surface_rolling_heat"), get("tyre_cool_factor"), get("rolling_speed_factor"),
-                   get("tyre_aligning_scale"))
+                   get("pressure_rolling_coefficient_per_psi"), get("tyre_aligning_scale"),
+                   get("tyre_falloff_speed"), get("tyre_dropoff_gain"), get("tyre_dropoff_exponent"),
+                   get("tyre_flex_gain"), get("tyre_pressure_flex_gain"), get("tyre_combined_exponent"),
+                   get("tyre_combined_shape"), get("tyre_combined_brake_mult"), get("tyre_combined_load_gain"))
 
     def pressure(self, temperature, ambient):
         if self.cold_pressure <= 0:
@@ -136,6 +149,17 @@ class AxleTyre:
             scale *= sample(self.temp_curve, temperature)[0]
         return x*scale, y*scale
 
+    def peak_tangent(self, load, pressure):
+        if not self.inverse_peak:
+            return 0.
+        tangent = 1/self.inverse_peak
+        if self.flex_gain:
+            double_load_angle = min(math.radians(80), self.peak_angle*(1+self.flex_gain))
+            tangent += (math.tan(double_load_angle)-tangent)*(load/self.reference_load-1.)
+        if self.pressure_flex_gain and self.ideal_pressure:
+            tangent *= 1 + self.pressure_flex_gain*(1-pressure/self.ideal_pressure)
+        return max(tangent, .05/self.inverse_peak)
+
     def side_force(self, slip, capacity):
         if capacity <= 0:
             return 0.
@@ -146,13 +170,32 @@ class AxleTyre:
         magnitude, _ = self._friction(ratio)
         return math.copysign(capacity*magnitude, tangent)
 
-    def _friction(self, slip):
-        """Normalized Magic Formula with a peak at 1 and the declared sliding limit.
-
-        B=sqrt(3), C=3/2 make the maximum occur exactly at unit slip.
-        Rescale the descending branch to the tyre's own sliding coefficient.
-        Returns both the force and its derivative for the implicit spin solve.
-        """
+    def _friction(self, slip, peak_tangent=None):
+        """Return the combined-slip force fraction and its derivative w.r.t. normalized slip."""
+        if self.falloff_speed >= 0:
+            # AC's brush branch reaches the peak with zero slope. The published
+            # CSP dropoff model uses excess *physical* slip past that peak.
+            if slip <= 1.:
+                remaining = 1.-slip
+                return 1.-remaining**3, 3.*remaining**2
+            peak = 1/self.inverse_peak if peak_tangent is None else peak_tangent
+            excess = (slip-1.)*peak
+            inverse = 1/(1+self.falloff_speed*excess)
+            loss = (1-self.falloff)*(1-inverse)
+            gradient = (1-self.falloff)*self.falloff_speed*inverse**2
+            if self.dropoff_gain:
+                # tanh(x / 2) is numerically stable for the logistic blend.
+                # Once tanh rounds to one there is no contribution from its
+                # derivative. Bound the logarithm before exponentiating.
+                log_power = self.dropoff_exponent * (math.log(self.dropoff_gain)+math.log(excess))
+                if log_power >= 4.:
+                    return 1.-loss, -peak*gradient
+                power = math.exp(log_power)
+                blend = math.tanh(.5*power)
+                slope = .5*(1-blend**2)*self.dropoff_exponent*power/excess
+                return 1.-loss*blend, -peak*(gradient*blend + loss*slope)
+            return 1.-loss, -peak*gradient
+        # Generic tyres without authored falloff retain the normalized Magic Formula.
         q = math.sqrt(3.)*slip
         angle = 1.5*math.atan(q)
         magnitude = math.sin(angle)
@@ -163,44 +206,73 @@ class AxleTyre:
             slope *= scale
         return magnitude, slope
 
-    def contact(self, omega, roll, radius, drive, resistance, cap_x, cap_y, side_tangent, dt):
+    def envelope_parameters(self, load):
+        exponent = self.combined_exponent * (1+self.combined_load_gain*(load-self.reference_load)/100000.)
+        if self.combined_exponent == 2.:
+            shape = self.combined_shape
+        else:
+            shape = self.combined_shape*max(0., (exponent-2.)/(self.combined_exponent-2.))
+        return exponent, shape
+
+    @staticmethod
+    def envelope_radius(tx, ty, exponent, shape):
+        """Radius of the combined-force superellipse in a unit slip direction."""
+        if (exponent == 2. and shape == 0.) or tx == 0. or ty == 0.:
+            return 1.
+        a, b = sorted((abs(tx), abs(ty)))
+        # Evaluate the quadrant-dependent exponent on the unit slip direction.
+        order = max(1., exponent + shape*(.5-a*b))
+        return 1. / (b * (1.+(a/b)**order)**(1./order))
+
+    def contact(self, omega, roll, radius, drive, resistance, cap_x, cap_y, side_tangent, dt, *, arm=None, peak_tangent=None, load=None):
         """Implicit wheel, brake and combined tyre forces in the contact frame."""
+        arm = radius if arm is None else arm
         if not (self.peak_angle and self.inertia and cap_x and cap_y):
-            fx, spin = longitudinal_contact(omega, roll, radius, self.inertia, drive, resistance, cap_x, dt)
+            fx, spin = longitudinal_contact(omega, roll, radius, self.inertia, drive, resistance, cap_x, dt, arm=arm)
             fy = self.side_force(math.atan(side_tangent), cap_y)
             if cap_x and cap_y:
                 usage = math.hypot(fx/cap_x, fy/cap_y)
                 if usage > 1:
                     fy /= usage
                     fx, spin = longitudinal_contact(omega, roll, radius, self.inertia, drive, resistance,
-                                                    abs(fx)/usage, dt)
+                                                    abs(fx)/usage, dt, arm=arm)
             return fx, fy, spin
 
         # Elastic slip coordinates share a single adhesion/sliding envelope. This
         # also removes cornering authority as the wheel locks or spins up.
-        normalizer = self.cx_mult * self.inverse_peak / max(abs(roll), 1.)
-        side = side_tangent * self.inverse_peak
-        mobility = dt*radius/self.inertia
+        peak = 1/self.inverse_peak if peak_tangent is None else peak_tangent
+        normalizer = self.cx_mult / (peak*max(abs(roll), 1.))
+        side = side_tangent / peak
+        mobility = dt/self.inertia
+        drive_torque = drive*radius
+        resist_torque = resistance*radius
+
+        exponent, shape = self.envelope_parameters(self.reference_load if load is None else load)
 
         def contact_at(long):
             norm = math.hypot(long, side)
             if not norm:
-                return 0., 0., cap_x*1.5*math.sqrt(3.)
-            capacity = cap_x * (1 + self.brake_dx_mod if long*roll < 0 else 1.)
-            magnitude, slope = self._friction(norm)
+                return 0., 0., cap_x*(3. if self.falloff_speed >= 0 else 1.5*math.sqrt(3.))
+            braking = long*roll < 0
+            capacity = cap_x * (1 + self.brake_dx_mod if braking else 1.)
+            magnitude, slope = self._friction(norm, peak)
             tx, ty = long/norm, side/norm
-            return (capacity*magnitude*tx, cap_y*magnitude*ty,
-                    capacity*(slope*tx*tx + (magnitude/norm)*ty*ty))
+            order = exponent*self.combined_brake_mult if braking else exponent
+            scale = self.envelope_radius(tx, ty, order, shape)
+            # The Newton approximation holds envelope direction fixed. Its
+            # bracket still enforces the wheel momentum equation across a lock.
+            return (capacity*scale*magnitude*tx, cap_y*scale*magnitude*ty,
+                    capacity*scale*(slope*tx*tx + (magnitude/norm)*ty*ty))
 
         locked = -roll*normalizer
         # Static brake friction may balance exactly at zero angular velocity.
         locked_fx, locked_fy, _ = contact_at(locked)
-        imbalance = omega/mobility + drive - locked_fx
-        if abs(imbalance) <= resistance:
+        imbalance = omega/mobility + drive_torque - locked_fx*arm
+        if abs(imbalance) <= resist_torque:
             return locked_fx, locked_fy, 0.
-        free_spin = omega + mobility * (drive - math.copysign(resistance, imbalance))
+        free_spin = omega + mobility * (drive_torque - math.copysign(resist_torque, imbalance))
         free = (radius*free_spin - roll)*normalizer
-        factor = mobility*radius*normalizer
+        factor = mobility*arm*radius*normalizer
         lo, hi = sorted((0., free))
         # Safeguarded Newton for backward Euler at the end-of-step slip.
         long = free
@@ -217,32 +289,39 @@ class AxleTyre:
             step = long - residual/slope if slope > 0 else math.inf
             long = step if lo < step < hi else .5*(lo+hi)
         fx, fy, _ = contact_at(long)
-        return fx, fy, free_spin-mobility*fx
+        return fx, fy, free_spin-mobility*arm*fx
 
 
-def longitudinal_contact(omega, velocity, radius, inertia, drive, resistance, cap, dt):
+def longitudinal_contact(omega, velocity, radius, inertia, drive, resistance, cap, dt, *, arm=None):
     """Solve wheel inertia with bounded tyre traction and a brake that can hold zero.
 
-    drive/resistance are circumferential forces. The slope of the traction curve
+    Drive and resistance are forces referred to the rolling circumference.
+    The patch force acts on the wheel through the loaded moment arm. The slope of the traction curve
     uses a nominal 10% slip scale. Backward Euler treats the stiff adhesion region
     implicitly, including the zero-speed brake constraint. With no inertia data,
     use the pre-existing ideal rolling/torque-input limit.
     """
+    arm = radius if arm is None else arm
     if inertia == 0:
         if abs(velocity) > .005:
             force = drive - math.copysign(resistance, velocity)
         else:
             force = math.copysign(max(0., abs(drive)-resistance), drive)
+        if arm:
+            force *= radius / arm
+        elif force:
+            force = math.copysign(cap, force)
         return max(-cap, min(cap, force)), velocity / radius
 
     slope = cap / (.10 * max(abs(velocity), 1.))
     # Evaluate the tyre force at zero spin to determine if the brake can lock.
     locked_force = max(-cap, min(cap, -slope*velocity))
-    angular_mobility = dt * radius / inertia
-    torque_to_hold = omega / angular_mobility + drive - locked_force
-    if abs(torque_to_hold) <= resistance:
+    angular_mobility = dt / inertia
+    drive_torque, resist_torque = drive*radius, resistance*radius
+    torque_to_hold = omega / angular_mobility + drive_torque - locked_force*arm
+    if abs(torque_to_hold) <= resist_torque:
         return locked_force, 0.
-    free_spin = omega + angular_mobility*(drive - math.copysign(resistance, torque_to_hold))
-    k = slope / (1 + slope*angular_mobility*radius)
+    free_spin = omega + angular_mobility*(drive_torque - math.copysign(resist_torque, torque_to_hold))
+    k = slope / (1 + slope*angular_mobility*arm*radius)
     force = max(-cap, min(cap, k*(radius*free_spin - velocity)))
-    return force, free_spin - angular_mobility*force
+    return force, free_spin - angular_mobility*arm*force

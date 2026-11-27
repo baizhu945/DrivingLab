@@ -19,6 +19,20 @@ class AcParameterTests(unittest.TestCase):
     def write(self, name, text):
         (self.data / name).write_text(text)
 
+    def test_tyre_brush_parameters_and_practical_temperature(self):
+        self.write("tyres.ini", "[FRONT]\nFRICTION_LIMIT_ANGLE=7\nFALLOFF_SPEED=4\n"
+                   "DROPOFF_FACTOR_0=28\nDROPOFF_FACTOR_1=.6\nFLEX_GAIN=.12\nPRESSURE_FLEX_GAIN=.35\n"
+                   "COMBINED_FACTOR=2.6\nCOMBINED_FACTOR_1=.7\nCOMBINED_FACTOR_LOAD_K=-.09\n"
+                   "COMBINED_FACTOR_BRAKE_MULT=1.1\n[REAR]\nFALLOFF_SPEED=0\n"
+                   "[_EXTENSION]\nPRACTICAL_TEMP_RATIO=.4")
+        model = vehicle_configuration(self.root)
+        for suffix, expected in (("falloff_speed", 4.), ("dropoff_gain", 28.), ("dropoff_exponent", .6),
+                                 ("flex_gain", .12), ("pressure_flex_gain", .35), ("combined_exponent", 2.6),
+                                 ("combined_shape", .7), ("combined_load_gain", -.09), ("combined_brake_mult", 1.1)):
+            self.assertEqual(model["front_tyre_"+suffix], expected)
+        self.assertEqual(model["rear_tyre_falloff_speed"], 0.)
+        self.assertEqual(model["tyre_surface_grip_temperature_fraction"], .4)
+
     def test_vertical_fins_retain_mounting_and_angle_dependent_areas(self):
         self.write("suspensions.ini", "[BASIC]\nWHEELBASE=2.4\nCG_LOCATION=.4")
         self.write("aero.ini", "[FIN_0]\nCHORD=.5\nSPAN=2\nPOSITION=.3,.4,-1\nANGLE=2\n"
@@ -147,7 +161,7 @@ class AcParameterTests(unittest.TestCase):
         self.write(
             "tyres.ini",
             "[FRONT]\nPRESSURE_STATIC=22\nPRESSURE_IDEAL=25\n"
-            "PRESSURE_D_GAIN=.012\nSPEED_SENSITIVITY=.002\n",
+            "PRESSURE_D_GAIN=.012\nPRESSURE_RR_GAIN=.5\nSPEED_SENSITIVITY=.002\n",
         )
         for share in (".35", "35"):
             self.write(
@@ -158,6 +172,7 @@ class AcParameterTests(unittest.TestCase):
             self.assertEqual(model["front_tyre_cold_pressure_psi"], 22.0)
             self.assertEqual(model["front_tyre_ideal_pressure_psi"], 25.0)
             self.assertEqual(model["front_tyre_pressure_loss_per_psi"], 0.012)
+            self.assertEqual(model["front_pressure_rolling_coefficient_per_psi"], .0005)
             self.assertEqual(model["front_tyre_speed_sensitivity_s_per_m"], 0.002)
 
     def test_wing_and_two_dimensional_map(self):

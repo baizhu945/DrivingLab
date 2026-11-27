@@ -117,6 +117,55 @@ class ContactTests(unittest.TestCase):
         self.assertAlmostEqual(reverse[0], -locked[0])
         self.assertAlmostEqual(reverse[1], -locked[1])
 
+    def test_authored_brush_peak_transition_and_derivative(self):
+        tyre = Vehicle({"front_tyre_peak_angle_deg": 8, "front_tyre_falloff": .65,
+                        "front_tyre_falloff_speed": 4., "front_tyre_dropoff_gain": 18.,
+                        "front_tyre_dropoff_exponent": .6}).tyres[0]
+        peak = math.tan(tyre.peak_angle)
+        self.assertEqual(tyre._friction(.5, peak)[0], .875)
+        self.assertEqual(tyre._friction(1., peak), (1., 0.))
+        for slip in (.1, .6, 1.001, 2., 15.):
+            val, slope = tyre._friction(slip, peak)
+            delta = 1.e-6
+            numeric = (tyre._friction(slip+delta, peak)[0] - tyre._friction(slip-delta, peak)[0])/(2*delta)
+            self.assertAlmostEqual(slope, numeric, places=6)
+            self.assertGreater(val, 0.)
+            self.assertLessEqual(val, 1.)
+        self.assertAlmostEqual(tyre._friction(1.e14, peak)[0], .65)
+        self.assertGreater(tyre._friction(2., peak)[0], tyre._friction(2., 2*peak)[0])
+
+    def test_combined_envelope_shape_preserves_axes_and_wheel_momentum(self):
+        for setting in ({"front_tyre_falloff_speed": -.2}, {"rear_tyre_combined_brake_mult": 0.},
+                        {"tyre_surface_grip_temperature_fraction": 1.2}):
+            with self.assertRaises(ValueError):
+                Vehicle(setting)
+        tyre = Vehicle({"front_tyre_combined_exponent": 3., "front_tyre_combined_shape": .5,
+                        "front_tyre_combined_brake_mult": 1.1, "front_tyre_combined_load_gain": -5.,
+                        "front_tyre_peak_angle_deg": 7., "front_tyre_falloff_speed": 2.,
+                        "front_tyre_falloff": .8, "front_wheel_inertia_kgm2": .55}).tyres[0]
+        exp, shape = tyre.envelope_parameters(tyre.reference_load)
+        self.assertEqual((exp, shape), (3., .5))
+        self.assertLess(tyre.envelope_parameters(2.*tyre.reference_load)[0], exp)
+        tx = ty = math.sqrt(.5)
+        self.assertAlmostEqual(tyre.envelope_radius(tx, ty, exp, shape), 2**(1/2-1/3))
+        self.assertEqual(tyre.envelope_radius(1., 0., 3., .5), 1.)
+        self.assertAlmostEqual(tyre.envelope_radius(-tx, ty, 2.4, 2.), tyre.envelope_radius(ty, -tx, 2.4, 2.))
+        self.assertLess(tyre.envelope_radius(tx, ty, 1., 0.), 1.)
+        for drive in (-1500., 0., 1500.):
+            fx, fy, spin = tyre.contact(60., 18., .3, drive, 0., 2600., 2900., .08, .002,
+                                        arm=.28, load=1500.)
+            self.assertAlmostEqual(.55*(spin-60.), .002*(drive*.3 - fx*.28))
+            self.assertGreater(fy, 0.)
+
+    def test_pressure_and_load_change_peak_together(self):
+        tyre = Vehicle({"front_tyre_peak_angle_deg": 6., "front_tyre_flex_gain": .2,
+                        "front_tyre_ideal_pressure_psi": 25., "front_tyre_pressure_flex_gain": .5,
+                        "front_tyre_reference_load_n": 2000.}).tyres[0]
+        self.assertAlmostEqual(tyre.peak_tangent(2000., 25.), math.tan(math.radians(6.)))
+        self.assertAlmostEqual(tyre.peak_tangent(4000., 25.), math.tan(math.radians(7.2)))
+        self.assertGreater(tyre.peak_tangent(2000., 18.), tyre.peak_tangent(2000., 25.))
+        self.assertGreater(tyre.peak_tangent(0., 400.), 0.)
+
     def test_camber_thrust_compression_growth_and_reset(self):
         sim = Vehicle({axle+field: value for axle in ("front", "rear") for field, value in {
             "_static_camber_deg": -1.5, "_tyre_camber_gain": .1, "_tyre_rate_n_per_m": 200000.,
@@ -135,6 +184,37 @@ class ContactTests(unittest.TestCase):
         self.assertEqual(tyre.loaded_radius(.3, 0., 20.), .3)
         self.assertGreater(tyre.loaded_radius(.3, 1000., 25.), tyre.loaded_radius(.3, 1000., 20.))
         self.assertEqual(sim.reset()["wheel_rolling_radius_m"], (.3,)*4)
+
+    def test_tread_speed_and_patch_torque_use_distinct_radii(self):
+        for peak in (0., 8.):
+            tyre = Vehicle({"front_tyre_peak_angle_deg": peak, "front_wheel_inertia_kgm2": .7}).tyres[0]
+            rolling, arm, dt = .31, .28, .002
+            for direction in (-1, 1):
+                omega = 40.*direction
+                speed = omega*rolling
+                fx, _, spin = tyre.contact(omega, speed, rolling, 0., 0., 2000., 2000., 0., dt, arm=arm)
+                self.assertAlmostEqual(fx, 0.)
+                self.assertAlmostEqual(spin, omega)
+                drive, loss = direction*400., 10.
+                fx, _, spin = tyre.contact(omega, speed, rolling, drive, loss, 2000., 2000., 0., dt, arm=arm)
+                self.assertGreater(direction*fx, 0.)
+                self.assertAlmostEqual(tyre.inertia*(spin-omega)/dt,
+                                       (drive-direction*loss)*rolling - fx*arm, places=7)
+
+    def test_underinflation_increases_rolling_resistance_in_both_directions(self):
+        def coast(ideal, direction):
+            params = {"drag_area_m2": 0., "rolling_resistance_coefficient": .01}
+            for axle in ("front", "rear"):
+                params.update({f"{axle}_tyre_cold_pressure_psi": 20.,
+                               f"{axle}_tyre_ideal_pressure_psi": ideal,
+                               f"{axle}_pressure_rolling_coefficient_per_psi": .001})
+            car = Vehicle(params)
+            car.u = direction * 10.
+            return car.step(0., 0., 0.)["acceleration_body_x_g"]
+        for direction in (-1, 1):
+            normal = coast(20., direction)
+            self.assertAlmostEqual(coast(18., direction), normal)
+            self.assertAlmostEqual(coast(25., direction) - normal, -direction * .005, places=6)
 
     def test_cornering_load_transfer_conserves_normal_load(self):
         sim = Vehicle({"front_track_m": 1.6, "rear_track_m": 1.5})
