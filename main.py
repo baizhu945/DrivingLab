@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from controls import CSVDriver, ExternalDriver, PythonDriver
+from controls import CAR_SWITCHES, CSVDriver, ExternalDriver, PythonDriver
 from kn5 import load_kn5
 from recorder import Recorder
 from track import Track
@@ -25,13 +25,19 @@ class Simulation:
     def __init__(self, args):
         self.args = args
         self.dt = 1 / args.hz
-        self.track = Track(args.track_dir, geometry=not args.headless)
+        spawn = None if args.spawn in ("track", "recorded") else args.spawn
+        self.track = Track(args.track_dir, geometry=not args.headless, spawn=spawn)
         self.car_mesh = []
         if args.mesh and not args.headless:
             self.car_mesh = load_kn5(args.mesh, textured=True, texture_dir=args.textures)[0]
             if not self.car_mesh:
                 raise ValueError(f"车辆模型中没有可绘制的静态网格：{args.mesh.name}")
-        self.vehicle = Vehicle(config=args.vehicle_config, dt=self.dt)
+        from garage_setup import vehicle_configuration
+        car_dir = args.mesh.parent if args.mesh else None
+        self.vehicle = Vehicle(config=vehicle_configuration(car_dir, args.vehicle_config), dt=self.dt)
+        self.script_dir = None
+        if car_dir and not getattr(args, "no_car_script", False) and (car_dir / "data/script.lua").is_file():
+            self.script_dir = car_dir / "data"
         self.steer_lock_deg = self.vehicle.steer_lock
         self.csv = CSVDriver(args.csv) if args.csv else None
         self.use_scripted_input = bool(self.csv or args.controller or args.external)
@@ -57,6 +63,14 @@ class Simulation:
             heading = math.radians(self.args.heading)
         self.state = SimpleNamespace(**self.vehicle.reset(x, z, heading))
         self.state.lap = 0
+        self.car_script = self.script_error = None
+        if self.script_dir is not None:
+            from car_script import CarScript
+            try:
+                self.car_script = CarScript(self.script_dir, self.vehicle.parameters)
+                self.script_update({}, initializing=True)
+            except (OSError, ValueError) as error:
+                self.disable_car_script(error)
         self.observe()
         duration = self.csv.duration if self.csv else math.inf
         if self.args.seconds is not None:
@@ -64,6 +78,24 @@ class Simulation:
         self.limit = math.ceil(duration / self.dt) if math.isfinite(duration) else math.inf
         if self.args.output:
             self.toggle_recording()
+
+    def disable_car_script(self, error):
+        self.car_script = None
+        self.script_error = str(error)
+        print(f"driving-lab: {error} (using standard vehicle model)", file=sys.stderr)
+
+    def script_update(self, command, initializing=False):
+        if self.car_script is None:
+            return {}
+        state = self.state
+        pit = self.track.starts.get("pits")
+        in_pit = bool(pit and math.hypot(state.x - pit[0], state.z - pit[1]) <= 3)
+        try:
+            return self.car_script.update(state, command, self.dt, self.track.height_at(state.x, state.z),
+                                          in_pit, initializing)
+        except ValueError as error:
+            self.disable_car_script(error)
+            return {}
 
     def observe(self):
         s = self.state
@@ -79,11 +111,16 @@ class Simulation:
                                 steering_ratio=self.vehicle.parameters.steering_ratio,
                                 target_bearing_left_rad=(math.atan2(dx, dz)-s.heading+math.pi) % (2*math.pi)-math.pi,
                                 target_distance_m=math.hypot(dx, dz))
+        if self.car_script:
+            self.observation["script_events"] = self.car_script.events
+            self.observation["electric_wheel_torques_nm"] = self.car_script.wheel_torques
 
     def control_at_time(self):
         if self.csv:
-            _, angle, gas, brake, *_ = self.csv.sample((self.tick+1) * self.dt)
-            return dict(steer_deg=angle, throttle=gas/100, brake=brake/100, gear=1, enabled=True)
+            t = (self.tick+1) * self.dt
+            _, angle, gas, brake, *_ = self.csv.sample(t)
+            return dict(steer_deg=angle, throttle=gas/100, brake=brake/100, gear=1,
+                        enabled=True, **self.csv.switches_at(t))
         return self.driver.control(self.tick*self.dt, self.observation.copy())
 
     def step(self, command):
@@ -92,7 +129,8 @@ class Simulation:
         action = {k:command[k] for k in ("steer_deg", "throttle", "brake")}
         action.update(gear=command.get("gear",1), enabled=command.get("enabled",True))
         last = self.state
-        s = self.state = SimpleNamespace(**self.vehicle.step(**action))
+        forces = self.script_update(command)
+        s = self.state = SimpleNamespace(**self.vehicle.step(**action, **forces))
         if self.track.crossing((last.x,last.z),(s.x,s.z),self.next_gate) is not None:
             if self.next_gate == 0:
                 self.laps += int(self.crossed_start)
@@ -102,6 +140,8 @@ class Simulation:
         self.tick += 1
         self.observe()
         if self.recorder:
+            if self.script_dir:
+                action.update({k: bool(command.get(k)) for k in CAR_SWITCHES})
             self.recorder.record(self.tick, self.tick*self.dt, action, {k:getattr(s,k) for k in OBSERVATIONS})
         self.finished = self.tick >= self.limit
         return self.observation
@@ -114,7 +154,8 @@ class Simulation:
             base = self.args.output or Path('runs')
             base.mkdir(parents=True,exist_ok=True)
             session = Path(tempfile.mkdtemp(prefix='session-',dir=base))
-            self.recorder = Recorder(session,ACTIONS,OBSERVATIONS)
+            input_fields = ACTIONS + CAR_SWITCHES if self.script_dir else ACTIONS
+            self.recorder = Recorder(session,input_fields,OBSERVATIONS)
             print('Recording directory:',session)
         self.recording = self.recorder is not None
         return self.recording
@@ -136,16 +177,18 @@ def start_simulation(args):
     from content_library import ContentLibrary
     from launcher import choose_content
 
-    def start(car, track):
+    def start(car, track, spawn=None, config=None):
         options = argparse.Namespace(**vars(args))
         options.mesh = car.mesh
         options.textures = car.textures
-        options.vehicle_config = car.vehicle_config
+        options.vehicle_config = config if config is not None else car.vehicle_config
+        options.spawn = spawn or args.spawn
         options.track_dir = track.track_dir
         options.window_title = f"Driving Lab — {car.label} · {track.label}"
         return Simulation(options)
 
-    return choose_content(ContentLibrary(), start)
+    preferred = {"spawn": args.spawn} if args.spawn in ("grid", "pits", "hotlap") else None
+    return choose_content(ContentLibrary(), start, preferred, session_start=start, controls_path=args.controls)
 
 
 def main():
@@ -156,13 +199,14 @@ def main():
     parser.add_argument('--mesh', type=Path, help='external static KN5 car model')
     parser.add_argument('--textures', type=Path, help='local texture overrides')
     parser.add_argument('--vehicle-config', type=Path, help='optional local vehicle parameter JSON')
+    parser.add_argument('--no-car-script', action='store_true', help='use the standard drivetrain with this car')
     parser.add_argument('--headless', action='store_true')
     parser.add_argument('--list-devices', action='store_true')
     group=parser.add_mutually_exclusive_group()
     group.add_argument('--csv',type=Path)
     group.add_argument('--controller',type=Path)
     group.add_argument('--external',metavar='COMMAND')
-    parser.add_argument('--spawn',choices=('track','recorded'),default='track')
+    parser.add_argument('--spawn',choices=('track','grid','pits','hotlap','recorded'),default='track')
     parser.add_argument('--heading',type=float,help='initial heading in degrees from +Z towards +X')
     parser.add_argument('--seconds',type=float)
     parser.add_argument('--hz',type=int,default=120)

@@ -11,7 +11,8 @@ let
   modules = [
     "main.py" "vehicle.py" "track.py" "kn5.py" "csp_config.py" "controls.py"
     "recorder.py" "verify.py" "native_ui.py" "native_view.py" "native_controls.py"
-    "content_library.py" "launcher.py"
+    "content_library.py" "launcher.py" "launcher_preview.py" "bindings_ui.py"
+    "garage_setup.py" "car_script.py" "car_script.lua"
   ];
   examples = [ "examples/line_follower.py" "examples/stdio_driver.py" ];
 in pkgs.stdenvNoCC.mkDerivation {
@@ -25,7 +26,7 @@ in pkgs.stdenvNoCC.mkDerivation {
   nativeBuildInputs = [ pkgs.makeWrapper ];
   installPhase = ''
     mkdir -p "$out/lib/driving-lab" "$out/bin"
-    cp *.py "$out/lib/driving-lab/"
+    cp *.py car_script.lua "$out/lib/driving-lab/"
     cp -r examples "$out/lib/driving-lab/"
     mkdir -p "$out/share/applications"
     cp ${desktop}/share/applications/driving-lab.desktop "$out/share/applications/"
@@ -33,7 +34,7 @@ in pkgs.stdenvNoCC.mkDerivation {
       --add-flags "$out/lib/driving-lab/main.py" \
       --set DRIVING_LAB_SDL2 "${runtime.DRIVING_LAB_SDL2}" \
       --set DRIVING_LAB_GL "${runtime.DRIVING_LAB_GL}" \
-      --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.xdg-utils ]}" \
+      --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.xdg-utils pkgs.fontconfig ]}" \
       --prefix LD_LIBRARY_PATH : "${runtime.LD_LIBRARY_PATH}"
   '';
   meta.mainProgram = "driving-lab";

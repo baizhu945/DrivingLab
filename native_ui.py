@@ -6,7 +6,7 @@ import struct
 import time
 from pathlib import Path
 
-from native_controls import SDL, Calibration, Devices, Inputs, list_devices
+from native_controls import SDL, Calibration, Devices, Inputs, DEVICE_ACTIONS, list_devices
 
 __all__ = ["add_ui_args", "list_devices", "run_ui"]
 
@@ -80,6 +80,7 @@ def run_ui(sim, args):
         devices = Devices(s)
         inputs = Inputs(devices, args)
         view = View(s, window, sim)
+        view.key_labels = {role: " / ".join(keys) or "—" for role, keys in inputs.key_names.items()}
         event = C.create_string_buffer(64)
         frames = 0
         accumulator = 0.0
@@ -89,12 +90,6 @@ def run_ui(sim, args):
         cameras = ["chase", "nose", "map"]
         camera = args.camera
         cmd = {}
-        key_actions = {
-            8: "enable",
-            9: "forward",
-            17: "neutral",
-            5: "reverse",
-        }
         while True:
             start = time.monotonic()
             elapsed = min(0.25, start - previous)
@@ -107,6 +102,7 @@ def run_ui(sim, args):
                     devices.refresh()
                 elif kind == 0x300 and event[13] == b"\x00":
                     (key,) = struct.unpack_from("=i", event.raw, 16)
+                    action = inputs.key_actions.get(key)
                     if key == 41:
                         if calibration:
                             calibration = None
@@ -119,20 +115,20 @@ def run_ui(sim, args):
                     elif calibration:
                         if key in (40, 88) and calibration.capture():
                             calibration = None
-                    elif key == 60:
+                    elif action == "record":
                         sim.toggle_recording()
-                    elif key == 43:
+                    elif action == "camera":
                         camera = cameras[(cameras.index(camera) + 1) % len(cameras)]
-                    elif key == 11:
+                    elif action == "help":
                         show_help = not show_help
-                    elif key == 19:
+                    elif action == "pause":
                         paused = not paused
-                    elif key == 21:
+                    elif action == "reset":
                         sim.reset()
                         inputs.reset()
                         accumulator = 0
-                    elif key in key_actions and not sim.use_scripted_input:
-                        inputs.action(key_actions[key])
+                    elif action in DEVICE_ACTIONS and not sim.use_scripted_input:
+                        inputs.action(action)
             s.JoystickUpdate()
             inputs.update_buttons(
                 suppress=calibration or sim.use_scripted_input or paused

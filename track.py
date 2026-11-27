@@ -2,6 +2,7 @@
 
 import math
 import struct
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -38,15 +39,55 @@ def read_ai_bytes(stream, count):
     return data
 
 
+def _node_starts(nodes):
+    starts = {}
+    for kind, name in (("grid", "AC_START_0"), ("pits", "AC_PIT_0"),
+                       ("hotlap", "AC_HOTLAP_START_0")):
+        matrix = nodes.get(name)
+        if matrix is not None:
+            dx, dz = float(matrix[2, 0]), float(matrix[2, 2])
+            if math.hypot(dx, dz) > 1e-8:
+                starts[kind] = (float(matrix[3, 0]), float(matrix[3, 2]), math.atan2(dx, dz))
+    return starts
+
+
+@lru_cache(maxsize=64)
+def _cached_starts(model, identity):
+    # The stat signature in the cache key changes when a mod is edited or replaced.
+    _, nodes, _ = load_kn5(model, geometry=False)
+    return _node_starts(nodes)
+
+
+def start_locations(track_dir):
+    """Return the available starting positions without decoding textures or meshes."""
+    if track_dir is None:
+        return {"grid": (0., 0., 0.)}
+    model = base_kn5(track_dir)
+    stat = model.stat()
+    return dict(_cached_starts(model, (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)))
+
+
+def _select_start(starts, spawn):
+    if not starts:
+        raise ValueError("赛道没有可用的发车位、维修区或飞驰圈起点")
+    if spawn is None:
+        return next(iter(starts.values()))
+    if spawn not in starts:
+        raise ValueError(f"该赛道没有 {spawn} 起点")
+    return starts[spawn]
+
+
 class Track:
-    def __init__(self, track_dir=None, geometry=False):
+    def __init__(self, track_dir=None, geometry=False, spawn=None):
         if track_dir is None:
             # Synthetic geometry defined analytically, independent of supplied tracks.
             t = np.arange(192) * (2 * np.pi / 192)
             line = np.column_stack((45 * (1 - np.cos(t)), np.zeros(len(t)), 75 * np.sin(t)))
             widths = np.full((len(t), 2), 4.)
             self.render_mesh, self.cones = [], []
-            self.name, self.start = "Demo oval", (0., 0., 0.)
+            self.name = "Demo oval"
+            self.starts = start_locations(None)
+            self.start = _select_start(self.starts, spawn)
             self._set_line(line, widths)
             self.gates = [(self._line[i], self._unit[i], 4.) for i in (0, len(t)//2)]
             return
@@ -75,16 +116,8 @@ class Track:
         self.name = self.root.name
         self._set_line(line, detail[:, 5:7])
         self.cones = []
-        m = nodes.get("AC_START_0")
-        if m is None:
-            m = nodes.get("AC_PIT_0")
-        if m is None:
-            raise ValueError("Missing KN5 start/pit transform")
-        self.start = (
-            float(m[3, 0]),
-            float(m[3, 2]),
-            math.atan2(float(m[2, 0]), float(m[2, 2])),
-        )
+        self.starts = _node_starts(nodes)
+        self.start = _select_start(self.starts, spawn)
         # Read each numbered timing gate in course order; crossing the start line
         # alone is insufficient to complete a lap on a multi-sector circuit.
         self.gates = []

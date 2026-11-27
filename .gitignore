@@ -8,6 +8,11 @@
 !/main.py
 !/content_library.py
 !/launcher.py
+!/launcher_preview.py
+!/bindings_ui.py
+!/garage_setup.py
+!/car_script.py
+!/car_script.lua
 !/vehicle.py
 !/track.py
 !/kn5.py
@@ -22,6 +27,10 @@
 !/test_vehicle.py
 !/test_view_orientation.py
 !/test_content_library.py
+!/test_garage_setup.py
+!/test_track_starts.py
+!/test_key_bindings.py
+!/test_car_script.py
 !/examples/
 /examples/*
 !/examples/line_follower.py

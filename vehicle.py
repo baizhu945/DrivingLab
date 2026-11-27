@@ -98,7 +98,8 @@ class Vehicle:
     ``config`` is an explicit parameter mapping or JSON file, never an asset
     directory. ``step`` takes handwheel degrees and normalized pedals. No
     controller or drivetrain script is executed. ``enabled`` is an ordinary
-    caller-supplied drive-enable Boolean, with no vehicle-specific state machine.
+    caller-supplied drive-enable Boolean. An external controller may supply
+    signed drive torques at the four contact patches in FL, FR, RL, RR order.
     """
 
     def __init__(self, config: Mapping[str, Any] | str | Path | None = None,
@@ -147,6 +148,10 @@ class Vehicle:
         self.temperature_c = float(self.blankets_temperature_c)
         self.front_lateral_force_n = self.rear_lateral_force_n = 0.0
         self.longitudinal_force_n = 0.0
+        self.wheel_longitudinal_force_n = self.wheel_lateral_force_n = (0.,) * 4
+        front = 0.5 * self.parameters.mass_kg * GRAVITY * self.parameters.front_weight_fraction
+        rear = 0.5 * self.parameters.mass_kg * GRAVITY - front
+        self.wheel_load_n = (front, front, rear, rear)
         self._controls = dict(steer_deg=0.0, throttle=0.0, brake=0.0,
                               gear=1, enabled=True)
         self.model_info["track_grip"] = self.track_grip
@@ -170,13 +175,15 @@ class Vehicle:
         return fx, fy
 
     def _integrate(self, h: float, steer: float, throttle: float,
-                   brake: float, gear: int, enabled: bool) -> None:
+                   brake: float, gear: int, enabled: bool, wheel_drive, tracks) -> None:
         p = self.parameters
         a = p.wheelbase_m * (1 - p.front_weight_fraction)
         b = p.wheelbase_m * p.front_weight_fraction
         delta = math.radians(steer / p.steering_ratio)
         speed = math.hypot(self.u, self.v)
-        drive = throttle * p.drive_force_n * gear if enabled else 0.0
+        drive = throttle * p.drive_force_n * gear if wheel_drive is None else sum(wheel_drive)
+        if not enabled:
+            drive = 0.0
         braking_capacity = brake * p.brake_force_n
         direction = 1.0 if self.u > 0.01 else -1.0 if self.u < -0.01 else 0.0
         rolling = p.rolling_resistance_coefficient * p.mass_kg * GRAVITY
@@ -199,10 +206,30 @@ class Vehicle:
         fy_front = p.cornering_stiffness_front_n_per_rad * alpha_front
         fy_rear = p.cornering_stiffness_rear_n_per_rad * alpha_rear
         mu = p.friction_coefficient * self.track_grip
-        front_fx, fy_front = self._limit_axle(fx * longitudinal_share, fy_front,
-                                             mu * normal_front)
-        rear_fx, fy_rear = self._limit_axle(fx * (1 - longitudinal_share), fy_rear,
-                                           mu * normal_rear)
+        self.wheel_load_n = (normal_front / 2,) * 2 + (normal_rear / 2,) * 2
+        drive_yaw_moment = 0.0
+        if wheel_drive is None:
+            front_fx, fy_front = self._limit_axle(fx * longitudinal_share, fy_front,
+                                                 mu * normal_front)
+            rear_fx, fy_rear = self._limit_axle(fx * (1 - longitudinal_share), fy_rear,
+                                               mu * normal_rear)
+            self.wheel_longitudinal_force_n = (front_fx / 2,) * 2 + (rear_fx / 2,) * 2
+            self.wheel_lateral_force_n = (fy_front / 2,) * 2 + (fy_rear / 2,) * 2
+        else:
+            # The split for mechanical brakes is independent of motor torque.
+            # At a standstill resistance is limited to the applied thrust.
+            front_fraction = (braking_capacity * p.brake_front_fraction
+                              + rolling * p.front_weight_fraction) / max(braking_capacity + rolling, 1e-9)
+            losses = (resistance * front_fraction / 2,) * 2 + (resistance * (1 - front_fraction) / 2,) * 2
+            lateral = (fy_front / 2,) * 2 + (fy_rear / 2,) * 2
+            forces = [self._limit_axle((thrust if enabled else 0.) - loss, side, mu * load)
+                      for thrust, loss, side, load in zip(wheel_drive, losses, lateral, self.wheel_load_n)]
+            self.wheel_longitudinal_force_n, self.wheel_lateral_force_n = zip(*forces)
+            fl, fr, rl, rr = self.wheel_longitudinal_force_n
+            front_fx, rear_fx = fl + fr, rl + rr
+            fy_front, fy_rear = sum(self.wheel_lateral_force_n[:2]), sum(self.wheel_lateral_force_n[2:])
+            if tracks is not None:
+                drive_yaw_moment = ((fr - fl) * tracks[0] + (rr - rl) * tracks[1]) / 2
         net_fx = front_fx + rear_fx
         net_fy = fy_front + fy_rear
         if speed > 0.001:
@@ -220,6 +247,7 @@ class Vehicle:
         kinematic_v = b * kinematic_yaw
         v = blend * v_dynamic + (1 - blend) * kinematic_v
         yaw = blend * yaw_dynamic + (1 - blend) * kinematic_yaw
+        yaw += h * drive_yaw_moment / p.yaw_inertia_kgm2
         if braking_capacity + rolling >= abs(drive) and self.u * u < 0:
             u = v = yaw = 0.0
         if abs(u) < 0.01 and abs(drive) <= braking_capacity + rolling:
@@ -240,18 +268,31 @@ class Vehicle:
             + p.road_heat_transfer_per_s * (self.road_temperature_c - self.temperature_c))
 
     def step(self, steer_deg: float, throttle: float, brake: float,
-             gear: int = 1, enabled: bool = True) -> dict[str, Any]:
+             gear: int = 1, enabled: bool = True, *, wheel_torques=None,
+             wheel_radii=None, wheel_tracks=None) -> dict[str, Any]:
         if not all(math.isfinite(float(v)) for v in (steer_deg, throttle, brake)):
             raise ValueError("Controls must be finite")
         if gear not in (-1, 0, 1):
             raise ValueError("gear must be -1, 0 or 1")
+        wheel_drive = None
+        if wheel_torques is not None:
+            if wheel_radii is None or len(wheel_radii) != 4 or len(wheel_torques) != 4:
+                raise ValueError("Expected four wheel torques and four rolling radii")
+            if not all(math.isfinite(t) for t in wheel_torques) or not all(
+                    math.isfinite(r) and r > 0 for r in wheel_radii):
+                raise ValueError("Wheel torques must be finite and radii positive")
+            wheel_drive = tuple(t / r for t, r in zip(wheel_torques, wheel_radii))
+            if wheel_tracks is not None and (len(wheel_tracks) != 2 or not all(
+                    math.isfinite(w) and w > 0 for w in wheel_tracks)):
+                raise ValueError("Expected positive front and rear track widths")
         steer = clamp(float(steer_deg), -self.steer_lock, self.steer_lock)
         gas, stop = clamp(float(throttle), 0.0, 1.0), clamp(float(brake), 0.0, 1.0)
         self._controls = dict(steer_deg=steer, throttle=gas, brake=stop,
                               gear=int(gear), enabled=bool(enabled))
         substeps = max(1, math.ceil(self.dt / 0.002))
         for _ in range(substeps):
-            self._integrate(self.dt / substeps, steer, gas, stop, int(gear), bool(enabled))
+            self._integrate(self.dt / substeps, steer, gas, stop, int(gear), bool(enabled),
+                            wheel_drive, wheel_tracks)
         self.time_s += self.dt
         return self.snapshot()
 
@@ -275,6 +316,9 @@ class Vehicle:
             "front_lateral_force_n": self.front_lateral_force_n,
             "rear_lateral_force_n": self.rear_lateral_force_n,
             "longitudinal_force_n": self.longitudinal_force_n,
+            "wheel_longitudinal_force_n": self.wheel_longitudinal_force_n,
+            "wheel_lateral_force_n": self.wheel_lateral_force_n,
+            "wheel_load_n": self.wheel_load_n,
             "tyre_temperature_c": self.temperature_c,
             "ambient_temperature_c": self.ambient_temperature_c,
             "road_temperature_c": self.road_temperature_c,

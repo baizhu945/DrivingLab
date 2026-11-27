@@ -20,6 +20,11 @@ class Reader:
             raise ValueError("Truncated KN5")
         return self.f.read(n)
 
+    def skip(self, n):
+        if not 0 <= n <= self.size - self.f.tell():
+            raise ValueError("Truncated KN5")
+        self.f.seek(n, io.SEEK_CUR)
+
     def u32(self, maximum=10000000):
         (value,) = struct.unpack("<I", self.read(4))
         if value > maximum:
@@ -66,9 +71,10 @@ def load_kn5(
         for _ in range(r.u32(10000)):
             r.read(4)
             name, size = r.string().lower(), r.u32(r.size)
-            raw = r.read(size)
             if geometry:
-                textures[name] = raw
+                textures[name] = r.read(size)
+            else:
+                r.skip(size)
         for _ in range(r.u32(20000)):
             name, shader = r.string(), r.string()
             _, alpha = r.read(2)
@@ -126,8 +132,12 @@ def load_kn5(
                         r.read(64)
                 n = r.u32(2000000)
                 stride = 44 if kind == 2 else 76
-                raw = r.read(n * stride)
-                indices = np.frombuffer(r.read(r.u32(12000000) * 2), dtype="<u2")
+                if geometry:
+                    raw = r.read(n * stride)
+                    indices = np.frombuffer(r.read(r.u32(12000000) * 2), dtype="<u2")
+                else:
+                    r.skip(n * stride)
+                    r.skip(r.u32(12000000) * 2)
                 mat_id = r.u32()
                 r.read(4)
                 near, far = struct.unpack("<2f", r.read(8))

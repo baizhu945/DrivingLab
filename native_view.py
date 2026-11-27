@@ -3,6 +3,8 @@
 import ctypes as C
 import glob
 import math
+import subprocess
+import textwrap
 from functools import lru_cache
 from pathlib import Path
 
@@ -317,8 +319,29 @@ def font(size, bold=False):
         return ImageFont.load_default(size=size)
 
 
+@lru_cache(maxsize=1)
+def cjk_font_path():
+    try:
+        return subprocess.check_output(["fc-match", "-f", "%{file}", ":lang=zh-cn"], text=True)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+@lru_cache(maxsize=24)
+def cjk_font(size):
+    path = cjk_font_path()
+    if path:
+        try:
+            return ImageFont.truetype(path, size)
+        except OSError:
+            pass
+    return font(size)
+
+
 def label(draw, x, y, text, size=14, color=(228, 237, 232), bold=False):
-    draw.text((x, y), str(text), font=font(size, bold), fill=color, anchor="lt")
+    text = str(text)
+    face = cjk_font(size) if any(ord(char) >= 0x2e80 for char in text) else font(size, bold)
+    draw.text((x, y), text, font=face, fill=color, anchor="lt")
 
 
 class View:
@@ -501,10 +524,10 @@ class View:
         g.BlendFunc(0x0302, 0x0303)
         g.Color4ub(255, 255, 255, 255)
         if self.cached_title is None:
-            im = Image.new("RGBA", (320, 54), (16, 24, 29, 222))
+            im = Image.new("RGBA", (320, 54), (23, 24, 27, 235))
             d = ImageDraw.Draw(im)
-            d.rectangle((0, 0, 4, 53), fill=(108, 235, 172))
-            label(d, 15, 10, "driving-lab", 17, bold=True)
+            d.rectangle((0, 0, 4, 53), fill=(214, 51, 53))
+            label(d, 15, 10, "Driving Lab", 17, bold=True)
             label(
                 d, 16, 32, self.track_name.replace("_", " "), 12, color=(168, 190, 176)
             )
@@ -517,7 +540,8 @@ class View:
         label(
             d, 249, 11, "REC" if recording else "STOP", 13, color=indicator, bold=True
         )
-        label(d, 249, 32, "F3", 11, color=(168, 190, 176))
+        keys = self.key_labels
+        label(d, 249, 32, keys["record"], 11, color=(178, 180, 186))
         self.panel(title, 18, 16)
         if camera != "map" and len(self.center) and w > 560:
             im = self.map_image.copy()
@@ -534,7 +558,24 @@ class View:
                                  st.z + arrow_length * math.cos(st.heading))
             d.line([(px, py), tip], fill=(255, 255, 255), width=2)
             self.panel(im, w - 204, 16)
-        hud = Image.new("RGBA", (min(550, w - 12), 102), (16, 24, 29, 232))
+        message = self.sim.car_script.message if self.sim.car_script else None
+        if self.sim.script_error:
+            message = ("Car script unavailable · standard physics", self.sim.script_error, True)
+        if message and not (help_open or calibration):
+            title, description, warning = message
+            wide = w >= 880
+            space = w - 570 if wide else w - 24
+            box_width = min(420, space)
+            lines = [s for row in description.splitlines()
+                     for s in textwrap.wrap(row, max(18, box_width // 9 - 3))][:7]
+            panel = Image.new("RGBA", (box_width, 34 + len(lines) * 18), (22, 23, 26, 235))
+            d = ImageDraw.Draw(panel)
+            d.rectangle((0, 0, 3, panel.height), fill=(241, 158, 35) if warning else (214, 51, 53))
+            label(d, 12, 8, title, 15, bold=True)
+            for index, line in enumerate(lines):
+                label(d, 12, 30 + index * 18, line, 14)
+            self.panel(panel, 350 if wide else 12, 16 if wide else 76)
+        hud = Image.new("RGBA", (min(550, w - 12), 102), (23, 24, 27, 234))
         d = ImageDraw.Draw(hud)
         label(d, 13, 12, f"{abs(st.speed_kmh):.0f}", 40, bold=True)
         label(d, 14, 65, "km/h", 14, color=(181, 201, 191))
@@ -571,9 +612,9 @@ class View:
         if w >= 820:
             im = Image.new("RGBA", (212, 30), (16, 24, 29, 199))
             d = ImageDraw.Draw(im)
-            label(d, 9, 9, "Tab  Camera      H  Controls", 12)
+            label(d, 9, 9, f'{keys["camera"]}  Camera     {keys["help"]}  Controls', 12)
             self.panel(im, w - im.width - 16, h - 42)
-        if calibration or help_open or paused or self.sim.use_scripted_input:
+        if calibration or help_open or paused or (self.sim.use_scripted_input and not message):
             if calibration:
                 lines = [
                     "Axis calibration",
@@ -586,16 +627,12 @@ class View:
             elif help_open:
                 lines = [
                     "Driving controls",
-                    "W / ↑  Throttle     S / ↓ / Space  Brake     A D / ← →  Steer",
-                    "E  Toggle input     F / N / B  Forward / neutral / reverse",
-                    "Tab  Camera     P  Pause     R  Reset    F2  Calibrate axes     Esc  Quit",
-                    "Mapped pad:  A  Toggle input    Y / B / Back  Forward / neutral / reverse",
-                    (
-                        "F3  Stop recording and export CSV"
-                        if recording
-                        else "F3  Start a new recording"
-                    )
-                    + "     H  Close controls",
+                    f'{keys["throttle"]}  Throttle    {keys["brake"]}  Brake',
+                    f'{keys["left"]}  Steer left    {keys["right"]}  Steer right',
+                    f'{keys["enable"]}  Input    {keys["forward"]} / {keys["neutral"]} / {keys["reverse"]}  Drive / neutral / reverse',
+                    f'{keys["extra_a"]}  Extra A    {keys["extra_c"]}  Extra C    {keys["extra_d"]}  Extra D',
+                    f'{keys["camera"]}  Camera    {keys["pause"]}  Pause    {keys["reset"]}  Reset',
+                    f'{keys["record"]}  Record    F2  Calibrate axes    Esc  Quit    {keys["help"]}  Close',
                 ]
             else:
                 lines = ["Paused" if paused else "Script playback"]

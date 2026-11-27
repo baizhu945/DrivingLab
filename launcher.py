@@ -1,5 +1,6 @@
-"""Native launcher for a writable Driving Lab content library."""
+"""Race-session launcher, asset previews and driver settings."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import subprocess
@@ -7,6 +8,18 @@ import sys
 import tempfile
 import tkinter as tk
 from tkinter import font, ttk
+
+from PIL import Image, ImageTk
+
+from launcher_preview import library_preview
+from track import start_locations
+
+
+BASE, CARD, FIELD = "#181a1e", "#23262b", "#1c1e22"
+TEXT, SOFT, EDGE = "#f1f2f4", "#b1b6be", "#3d4149"
+RED, ACTIVE = "#bb333a", "#d34148"
+SPAWN_NAMES = {"grid": "发车线  ·  Starting line", "pits": "维修区  ·  Pits",
+               "hotlap": "飞驰圈起点  ·  Hotlap start"}
 
 
 def read_selection(path):
@@ -27,26 +40,87 @@ def write_selection(path, selection):
         print(f"driving-lab: 无法保存上次选择：{error}", file=sys.stderr)
 
 
+def race_theme(window):
+    style = ttk.Style(window)
+    style.theme_use("clam")
+    window.configure(background=BASE)
+    style.configure(".", background=BASE, foreground=TEXT, bordercolor=EDGE,
+                    darkcolor=EDGE, lightcolor=EDGE, troughcolor=FIELD,
+                    fieldbackground=FIELD, selectbackground=RED, selectforeground="white")
+    style.configure("TLabel", background=BASE)
+    style.configure("Card.TFrame", background=CARD)
+    style.configure("Card.TLabel", background=CARD, foreground=TEXT)
+    style.configure("TButton", background="#353941", padding=(10, 5), borderwidth=0)
+    style.map("TButton", background=[("active", "#494e58")], foreground=[("disabled", "#858993")])
+    style.configure("Launch.TButton", background=RED, foreground="white", padding=(22, 8))
+    style.map("Launch.TButton", background=[("disabled", "#4c3940"), ("active", ACTIVE)])
+    style.configure("TNotebook", tabmargins=(0, 0, 0, 0), borderwidth=0)
+    style.configure("TNotebook.Tab", padding=(17, 7), background="#2b2e34")
+    style.map("TNotebook.Tab", background=[("selected", RED), ("active", EDGE)])
+    for name in ("TEntry", "TCombobox", "TSpinbox"):
+        style.configure(name, fieldbackground=FIELD, foreground=TEXT, arrowcolor=TEXT)
+        style.map(name, fieldbackground=[("disabled", CARD), ("readonly", FIELD)],
+                  foreground=[("disabled", SOFT), ("readonly", TEXT)],
+                  arrowcolor=[("disabled", SOFT)])
+    style.configure("Treeview", background=FIELD, fieldbackground=FIELD,
+                    stripedbackground=CARD, foreground=TEXT)
+    style.map("Treeview", background=[("disabled", CARD), ("selected", RED)],
+              foreground=[("disabled", SOFT), ("selected", "white")])
+    style.configure("Treeview.Heading", background=CARD, foreground=TEXT)
+    style.map("Treeview.Heading", background=[("active", EDGE)], foreground=[("disabled", SOFT)])
+    for name, value in (("background", FIELD), ("foreground", TEXT),
+                        ("selectBackground", RED), ("selectForeground", "white")):
+        window.option_add(f"*TCombobox*Listbox.{name}", value)
+
+
 class LibraryList:
-    def __init__(self, parent, column, title, open_folder):
-        panel = ttk.Frame(parent, padding=12, style="Card.TFrame")
-        panel.grid(row=0, column=column, sticky="nsew", padx=(0, 6) if column == 0 else (6, 0))
+    def __init__(self, parent, column, title, open_folder, on_select):
+        self.title = title
+        panel = ttk.Frame(parent, padding=10, style="Card.TFrame")
+        panel.grid(row=0, column=column, sticky="nsew", padx=(0, 5) if column == 0 else (5, 0))
         panel.columnconfigure(0, weight=1)
-        panel.rowconfigure(1, weight=1)
-        ttk.Label(panel, text=title, style="Card.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Button(panel, text="打开文件夹", command=open_folder).grid(row=0, column=1, columnspan=2, sticky="e")
+        panel.rowconfigure(1, weight=2)
+        panel.rowconfigure(2, weight=3)
+        self.heading = ttk.Label(panel, text=title, style="Card.TLabel")
+        self.heading.grid(row=0, column=0, sticky="w")
+        ttk.Button(panel, text="打开文件夹", command=open_folder).grid(row=0, column=1, sticky="e")
+        self.canvas = tk.Canvas(panel, bg=FIELD, width=1, height=142, highlightthickness=0)
+        self.canvas.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(8, 6))
+        self.image = self.photo = None
+        self.message = ""
+        self.canvas.bind("<Configure>", self.paint)
+        row = ttk.Frame(panel, style="Card.TFrame")
+        row.grid(row=2, column=0, columnspan=2, sticky="nsew")
         self.listbox = tk.Listbox(
-            panel, selectmode=tk.BROWSE, exportselection=False, activestyle="dotbox",
-            width=22, height=8, borderwidth=0, highlightthickness=1,
-            highlightbackground="#d3dcd6", highlightcolor="#286349",
-            background="#ffffff", foreground="#182d24", selectbackground="#d9eadd",
-            selectforeground="#153e2b", font="TkDefaultFont",
+            row, selectmode=tk.BROWSE, exportselection=False, activestyle="none",
+            width=17, height=5, borderwidth=0, highlightthickness=1,
+            highlightbackground=EDGE, highlightcolor=RED, background=FIELD,
+            foreground=TEXT, selectbackground="#783239", selectforeground="white",
+            font="TkDefaultFont",
         )
-        self.listbox.grid(row=1, column=0, columnspan=2, pady=(10, 0), sticky="nsew")
-        scrollbar = ttk.Scrollbar(panel, orient="vertical", command=self.listbox.yview)
-        scrollbar.grid(row=1, column=2, pady=(10, 0), sticky="ns")
-        self.listbox.configure(yscrollcommand=scrollbar.set)
+        self.listbox.pack(side="left", fill="both", expand=True)
+        self.listbox.bind("<<ListboxSelect>>", lambda event: on_select())
+        scroll = ttk.Scrollbar(row, orient="vertical", command=self.listbox.yview)
+        scroll.pack(side="right", fill="y")
+        self.listbox.configure(yscrollcommand=scroll.set)
         self.items = []
+
+    def show_preview(self, image=None, message=""):
+        self.image, self.message = image, message
+        self.paint()
+
+    def paint(self, event=None):
+        w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
+        self.canvas.delete("all")
+        self.photo = None
+        if self.image is None:
+            self.canvas.create_text(w/2, h/2, text=self.message, fill=SOFT, font="TkDefaultFont")
+        elif min(w, h) > 1:
+            scale = min(w / self.image.width, h / self.image.height)
+            size = (max(1, round(self.image.width * scale)), max(1, round(self.image.height * scale)))
+            resized = self.image.resize(size, Image.Resampling.BILINEAR)
+            self.photo = ImageTk.PhotoImage(resized, master=self.canvas)
+            self.canvas.create_image(w/2, h/2, image=self.photo)
 
     def selection(self):
         indices = self.listbox.curselection()
@@ -54,6 +128,7 @@ class LibraryList:
 
     def set_items(self, items, preferred):
         self.items = list(items)
+        self.heading.configure(text=f"{self.title}   /   {len(self.items)}")
         self.listbox.delete(0, "end")
         index = next((i for i, item in enumerate(self.items) if item.key), 0)
         for i, item in enumerate(self.items):
@@ -66,43 +141,60 @@ class LibraryList:
             self.listbox.see(index)
 
 
-def choose_content(library, start, preferred=None):
-    """Return start(selected_car, selected_track) on success, or None on cancel."""
+def choose_content(library, start, preferred=None, *, session_start=None, controls_path=None):
+    """Return the newly loaded simulation, or None after closing the launcher."""
+    from bindings_ui import build_bindings_page
+    from garage_setup import build_setup_page
+
     try:
         window = tk.Tk(className="DrivingLab")
     except tk.TclError as error:
         raise RuntimeError(f"无法打开图形选择窗口：{error}") from error
-    window.title("Driving Lab · 选择车辆与赛道")
-    window.minsize(560, 360)
-    window.geometry("720x440")
-    style = ttk.Style(window)
-    style.theme_use("clam")
-    title_font = font.Font(font="TkDefaultFont")
-    title_font.configure(size=17, weight="bold")
-    style.configure("TFrame", background="#f2f5f1")
-    style.configure("TLabel", background="#f2f5f1", foreground="#20352b")
-    style.configure("Card.TFrame", background="white")
-    style.configure("Card.TLabel", background="white", foreground="#20352b")
-    style.configure("TButton", padding=(10, 5))
-    style.configure("Launch.TButton", background="#285c45", foreground="white", padding=(17, 7))
-    style.map("Launch.TButton", background=[("active", "#1b4834")])
-    body = ttk.Frame(window, padding=(18, 16))
+    window.title("Driving Lab · 赛前准备")
+    screen_w, screen_h = window.winfo_screenwidth(), window.winfo_screenheight()
+    window.minsize(min(600, screen_w), min(440, screen_h))
+    window.geometry(f"{min(980, screen_w - 20)}x{min(690, screen_h - 50)}")
+    race_theme(window)
+    body = ttk.Frame(window, padding=(16, 12))
     body.pack(fill="both", expand=True)
     body.columnconfigure(0, weight=1)
-    body.rowconfigure(2, weight=1)
-    ttk.Label(body, text="选择车辆与赛道", font=title_font).grid(row=0, column=0, sticky="w")
-    ttk.Label(body, text="将解压后的模型放入对应文件夹，然后刷新列表。").grid(
-        row=1, column=0, sticky="w", pady=(3, 12)
-    )
-    lists = ttk.Frame(body)
-    lists.grid(row=2, column=0, sticky="nsew")
-    lists.columnconfigure((0, 1), weight=1, uniform="model")
-    lists.rowconfigure(0, weight=1)
+    body.rowconfigure(1, weight=1)
+    masthead = ttk.Frame(body)
+    masthead.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+    title_font = font.Font(font="TkDefaultFont")
+    title_font.configure(size=17, weight="bold")
+    tk.Frame(masthead, width=4, background=RED).pack(side="left", fill="y", padx=(0, 9))
+    ttk.Label(masthead, text="Driving Lab", font=title_font).pack(side="left")
+    book = ttk.Notebook(body)
+    book.grid(row=1, column=0, sticky="nsew")
+    session = ttk.Frame(book, padding=(0, 10, 0, 0))
+    controls = ttk.Frame(book, padding=8)
+    setup = ttk.Frame(book, padding=8)
+    for page, title in ((session, "驾驶"), (controls, "按键绑定"), (setup, "车辆调校")):
+        book.add(page, text=title)
+    setup_page = build_setup_page(setup, library)
+    controls_ready = False
+
+    def show_page(event=None):
+        nonlocal controls_ready
+        if book.select() == str(controls) and not controls_ready:
+            build_bindings_page(controls, controls_path or library.root / "controls.json")
+            controls_ready = True
+
+    book.bind("<<NotebookTabChanged>>", show_page)
+    session.columnconfigure((0, 1), weight=1, uniform="model")
+    session.rowconfigure(0, weight=1)
     status = tk.StringVar()
+    prefs_path = library.root / "selection.json"
+    initial = read_selection(prefs_path)
+    if preferred:
+        initial.update(preferred)
+    last_spawn = initial.get("spawn", "grid")
+    result = None
 
     def notice(message):
         message = " ".join(message.split())
-        status.set(message if len(message) <= 160 else message[:159] + "…")
+        status.set(message if len(message) <= 145 else message[:144] + "…")
 
     def open_folder(directory):
         try:
@@ -116,27 +208,89 @@ def choose_content(library, start, preferred=None):
             code = process.poll()
             if code is None:
                 window.after(500, poll)
-            elif code != 0:
+            elif code:
                 notice(f"请用文件管理器打开 {directory}")
-
         window.after(200, poll)
 
-    cars = LibraryList(lists, 0, "车辆", lambda: open_folder(library.cars_dir))
-    tracks = LibraryList(lists, 1, "赛道", lambda: open_folder(library.tracks_dir))
+    cars = LibraryList(session, 0, "车辆", lambda: open_folder(library.cars_dir), lambda: selected("car"))
+    tracks = LibraryList(session, 1, "赛道", lambda: open_folder(library.tracks_dir), lambda: selected("track"))
     panels = {"car": cars, "track": tracks}
-    prefs_path = library.root / "selection.json"
-    initial = read_selection(prefs_path)
-    if preferred:
-        initial.update(preferred)
-    result = None
+    options = ttk.Frame(session, padding=(0, 10, 0, 0))
+    options.grid(row=1, column=0, columnspan=2, sticky="ew")
+    ttk.Label(options, text="起始位置").pack(side="left", padx=(0, 10))
+    spawn = ttk.Combobox(options, state="readonly", width=24)
+    spawn.pack(side="left")
+    available_spawns = []
+
+    def changed_spawn(event):
+        nonlocal last_spawn
+        if spawn.current() >= 0:
+            last_spawn = available_spawns[spawn.current()]
+
+    spawn.bind("<<ComboboxSelected>>", changed_spawn)
+    status_label = ttk.Label(body, textvariable=status, foreground="#f3b8b8", wraplength=650)
+    status_label.grid(row=2, column=0, sticky="ew", pady=(4, 0))
+    status_label.bind("<Configure>", lambda e: status_label.configure(wraplength=max(160, e.width - 2)))
+    actions = ttk.Frame(body)
+    actions.grid(row=3, column=0, sticky="ew", pady=(6, 0))
+    actions.columnconfigure(2, weight=1)
+    pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="model-preview")
+    jobs = {}
+    current = {}
+
+    def schedule(name, function, *args):
+        old = jobs.pop(name, None)
+        if old:
+            old.cancel()
+        jobs[name] = pool.submit(function, *args)
+
+    def selected(kind, force=False):
+        item = panels[kind].selection()
+        if item is None or (not force and item == current.get(kind)):
+            return
+        current[kind] = item
+        notice("")
+        panels[kind].show_preview(message="载入预览…")
+        schedule(kind, library_preview, kind, item, library)
+        if kind == "track":
+            available_spawns.clear()
+            spawn.configure(values=(), state="disabled")
+            spawn.set("正在读取起点…")
+            launch_button.state(["disabled"])
+            schedule("locations", start_locations, item.track_dir)
+        else:
+            setup_page.select_car(item)
+
+    def poll_jobs():
+        for name, future in list(jobs.items()):
+            if not future.done():
+                continue
+            jobs.pop(name)
+            try:
+                value = future.result()
+            except MemoryError:
+                raise
+            except Exception as error:
+                # Other image decoders and malformed third-party files may raise
+                # their own exception types. Keep the rest of the garage usable.
+                value = None
+                if name == "locations":
+                    notice(f"无法读取赛道起点：{error}")
+            if name == "locations":
+                available_spawns[:] = [key for key in SPAWN_NAMES if key in (value or {})]
+                if available_spawns:
+                    spawn.configure(values=[SPAWN_NAMES[k] for k in available_spawns], state="readonly")
+                    spawn.current(available_spawns.index(last_spawn) if last_spawn in available_spawns else 0)
+                    launch_button.state(["!disabled"])
+                else:
+                    spawn.set("没有可用起点")
+            else:
+                panels[name].show_preview(value, "暂无模组预览")
+        window.after(60, poll_jobs)
 
     def current_keys():
-        # An automatic choice of the sole built-in item should not override
-        # the first model that the user adds to an empty library.
-        return {
-            kind: panel.selection().key for kind, panel in panels.items()
-            if len(panel.items) > 1 and panel.selection() is not None
-        }
+        return {kind: panel.selection().key for kind, panel in panels.items()
+                if len(panel.items) > 1 and panel.selection() is not None}
 
     def refresh(event=None):
         keys = current_keys() if cars.items or tracks.items else initial
@@ -145,9 +299,9 @@ def choose_content(library, start, preferred=None):
         except OSError as error:
             notice(f"无法读取模型库：{error}")
             return
-        cars.set_items(car_items, keys.get("car"))
-        tracks.set_items(track_items, keys.get("track"))
-        status.set("")
+        for kind, items in (("car", car_items), ("track", track_items)):
+            panels[kind].set_items(items, keys.get(kind))
+            selected(kind, force=True)
         if library.issues:
             issues_button.configure(text=f"查看扫描提示（{len(library.issues)}）")
             issues_button.grid()
@@ -160,7 +314,8 @@ def choose_content(library, start, preferred=None):
         dialog.transient(window)
         frame = ttk.Frame(dialog, padding=12)
         frame.pack(fill="both", expand=True)
-        details = tk.Text(frame, wrap="word", width=62, height=13, font="TkDefaultFont")
+        details = tk.Text(frame, wrap="word", width=62, height=13, font="TkDefaultFont",
+                          background=FIELD, foreground=TEXT, borderwidth=0)
         scroll = ttk.Scrollbar(frame, command=details.yview)
         details.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
@@ -172,14 +327,19 @@ def choose_content(library, start, preferred=None):
     def launch(event=None):
         nonlocal result
         car, track = cars.selection(), tracks.selection()
-        if car is None or track is None:
-            status.set("请选择一辆车和一条赛道。")
+        index = spawn.current()
+        if car is None or track is None or index < 0 or index >= len(available_spawns):
+            notice("请选择车辆、赛道和有效的起始位置。")
             return
-        status.set("正在加载所选模型…")
+        where = available_spawns[index]
+        status.set("正在载入驾驶会话…")
         window.configure(cursor="watch")
         window.update_idletasks()
         try:
-            result = start(car, track)
+            if session_start:
+                result = session_start(car, track, where, setup_page.vehicle_config())
+            else:
+                result = start(car, track)
         except MemoryError:
             raise
         except Exception as error:
@@ -187,15 +347,9 @@ def choose_content(library, start, preferred=None):
             return
         finally:
             window.configure(cursor="")
-        write_selection(prefs_path, current_keys())
+        write_selection(prefs_path, dict(current_keys(), spawn=where))
         window.destroy()
 
-    status_label = ttk.Label(body, textvariable=status, foreground="#91412c", wraplength=655)
-    status_label.grid(row=3, column=0, sticky="ew", pady=(6, 0))
-    status_label.bind("<Configure>", lambda event: status_label.configure(wraplength=max(160, event.width - 2)))
-    actions = ttk.Frame(body)
-    actions.grid(row=4, column=0, sticky="ew", pady=(8, 0))
-    actions.columnconfigure(2, weight=1)
     ttk.Button(actions, text="刷新列表", command=refresh).grid(row=0, column=0)
     issues_button = ttk.Button(actions, command=show_issues)
     issues_button.grid(row=0, column=1, padx=6)
@@ -207,7 +361,11 @@ def choose_content(library, start, preferred=None):
     launch_button.bind("<Return>", launch)
     window.bind("<F5>", refresh)
     window.bind("<Escape>", lambda event: window.destroy())
-    refresh()
-    cars.listbox.focus_set()
-    window.mainloop()
+    try:
+        refresh()
+        poll_jobs()
+        cars.listbox.focus_set()
+        window.mainloop()
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     return result

@@ -2,9 +2,11 @@
 
 import ctypes as C
 import ctypes.util
+import fcntl
 import glob
 import json
 import os
+import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -26,8 +28,13 @@ class GUID(C.Structure):
     _fields_ = [("data", C.c_ubyte * 16)]
 
 
+class ControllerButtonBinding(C.Structure):
+    # SDL_GameControllerButtonBind: the payload is a button/axis or a (hat, mask) pair.
+    _fields_ = [("kind", C.c_int), ("index", C.c_int), ("mask", C.c_int)]
+
+
 class SDL:
-    def __init__(self, video):
+    def __init__(self, video, background_input=False):
         self.lib = load_library(
             "DRIVING_LAB_SDL2",
             ["SDL2", "libSDL2-2.0.so.0"],
@@ -55,7 +62,11 @@ class SDL:
             "GameControllerOpen": (p, i),
             "GameControllerClose": (None, p),
             "GameControllerGetAxis": (C.c_int16, p, i),
+            "GameControllerGetBindForButton": (ControllerButtonBinding, p, i),
             "GameControllerGetButton": (C.c_uint8, p, i),
+            "GetKeyFromName": (C.c_int32, s),
+            "GetScancodeFromKey": (i, C.c_int32),
+            "GetScancodeFromName": (i, s),
             "GetKeyboardState": (p, p),
             "PollEvent": (i, p),
             "PumpEvents": (None,),
@@ -74,7 +85,7 @@ class SDL:
             fn = getattr(self.lib, "SDL_" + name)
             fn.argtypes, fn.restype = args, result
             setattr(self, name, fn)
-        self.SetHint(b"SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", b"0")
+        self.SetHint(b"SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", b"1" if background_input else b"0")
         if self.Init(0x2000 | 0x4000 | (0x20 if video else 0)):
             raise RuntimeError(self.error())
 
@@ -158,6 +169,15 @@ class Devices:
             for a in range(d.axes)
         }
 
+    def default_pad_button(self, role):
+        if role in DEFAULT_BUTTONS:
+            dev = next((d for d in self.items.values() if d.controller), None)
+            if dev:
+                binding = self.sdl.GameControllerGetBindForButton(dev.controller, DEFAULT_BUTTONS[role])
+                if binding.kind == 1:  # SDL_CONTROLLER_BINDTYPE_BUTTON
+                    return dev.token, binding.index
+        return None
+
     @property
     def pad(self):
         return next((d.controller for d in self.items.values() if d.controller), None)
@@ -209,7 +229,61 @@ class Binding:
         )
 
 
+# Values are SDL key names; profiles stay readable and can hold multiple aliases.
+DEFAULT_KEYS = {
+    "left": ("A", "Left"), "right": ("D", "Right"),
+    "throttle": ("W", "Up"), "brake": ("S", "Down", "Space"),
+    "enable": ("E",), "forward": ("F",), "neutral": ("N",), "reverse": ("B",),
+    "extra_a": ("Y",), "extra_c": ("C",), "extra_d": ("V",),
+    "camera": ("Tab",), "pause": ("P",), "reset": ("R",),
+    "record": ("F3",), "help": ("H",),
+}
+EXTRA_ACTIONS = ("extra_a", "extra_c", "extra_d")
 DEFAULT_BUTTONS = {"enable": 0, "neutral": 1, "forward": 3, "reverse": 4}
+DEVICE_ACTIONS = (*DEFAULT_BUTTONS, *EXTRA_ACTIONS)
+RESERVED_KEYS = {"Escape", "F2"}
+
+
+def read_profile(path):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError("控制配置必须是 JSON 对象")
+    return data
+
+
+def update_profile(path, sections):
+    """Merge changed sections under a lock; readers see either complete generation."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_name(path.name + ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = read_profile(path)
+        data.update(sections)
+        with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+            tmp = Path(directory) / "controls.json"
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            tmp.replace(path)
+
+
+def keyboard_bindings(config):
+    overrides = config.get("keys", {})
+    if not isinstance(overrides, dict):
+        raise ValueError("keys 应为动作到按键列表的映射")
+    result = {}
+    used = set()
+    for role, defaults in DEFAULT_KEYS.items():
+        keys = overrides.get(role, list(defaults))
+        if not isinstance(keys, list) or any(not isinstance(k, str) or not k for k in keys):
+            raise ValueError(f"无效的按键列表：{role}")
+        canonical = {k.casefold() for k in keys}
+        if len(canonical) != len(keys) or used & canonical or canonical & {"escape", "f2"}:
+            raise ValueError(f"重复绑定或保留按键：{role}")
+        used.update(canonical)
+        result[role] = list(keys)
+    return result
 
 
 def parse_axis(text):
@@ -225,7 +299,7 @@ def parse_axis(text):
 def parse_button(text):
     role, spec = text.split("=", 1)
     device, button = spec.rsplit(":", 1)
-    if role not in DEFAULT_BUTTONS or int(button) < 0:
+    if role not in DEVICE_ACTIONS or int(button) < 0:
         raise ValueError(f"Invalid button role or number: {text}")
     return role, (device, int(button))
 
@@ -235,26 +309,47 @@ class Inputs:
         self.devices = devices
         self.bindings, self.buttons = {}, {}
         self.profile = Path(args.controls).expanduser()
-        if self.profile.exists():
-            config = json.loads(self.profile.read_text())
-            for role, b in config.get("axes", {}).items():
-                self.bindings[role] = Binding(**b).validate(role)
-            for role, v in config.get("buttons", {}).items():
+        config = read_profile(self.profile)
+        self.key_names = keyboard_bindings(config)
+        self.key_codes = {}
+        self.key_actions = {}
+        for role, names in self.key_names.items():
+            codes = []
+            for name in names:
+                encoded = name.encode("utf-8")
+                symbol = devices.sdl.GetKeyFromName(encoded)
+                # A display-less SDL session may lack a keyboard layout.
+                code = devices.sdl.GetScancodeFromKey(symbol) or devices.sdl.GetScancodeFromName(encoded)
+                if not 0 < code < 512 or code in self.key_actions or code in (41, 59):
+                    raise ValueError(f"未知或重复的按键：{name}")
+                self.key_actions[code] = role
+                codes.append(code)
+            self.key_codes[role] = codes
+        for role, b in config.get("axes", {}).items():
+            self.bindings[role] = Binding(**b).validate(role)
+        for role, v in config.get("buttons", {}).items():
+            if v is None and role in DEVICE_ACTIONS:
+                self.buttons[role] = None
+            else:
                 name, binding = parse_button(f"{role}={v[0]}:{v[1]}")
                 self.buttons[name] = binding
         self.bindings.update(map(parse_axis, args.axis))
         self.buttons.update(map(parse_button, args.button))
+        self.cli_buttons = dict(map(parse_button, args.button))
         self.previous_buttons = set()
         self.reset()
 
     def reset(self):
         self.enabled = True
         self.gear = 0
+        self.extras = dict.fromkeys(EXTRA_ACTIONS, False)
         self.key_steer = self.key_gas = self.key_brake = 0.0
 
     def action(self, role):
         if role == "enable":
             self.enabled = not self.enabled
+        elif role in self.extras:
+            self.extras[role] = not self.extras[role]
         else:
             self.gear = {"forward": 1, "neutral": 0, "reverse": -1}[role]
 
@@ -262,15 +357,17 @@ class Inputs:
         active = set()
         pad = self.devices.pad
         sdl = self.devices.sdl
-        for role, button_index in DEFAULT_BUTTONS.items():
+        for role in DEVICE_ACTIONS:
             if role in self.buttons:
+                if self.buttons[role] is None:
+                    continue
                 sel, btn = self.buttons[role]
                 d = self.devices.lookup(sel)
                 pressed = (
                     d and btn < d.buttons and sdl.JoystickGetButton(d.joystick, btn)
                 )
             else:
-                pressed = pad and sdl.GameControllerGetButton(pad, button_index)
+                pressed = role in DEFAULT_BUTTONS and pad and sdl.GameControllerGetButton(pad, DEFAULT_BUTTONS[role])
             if pressed:
                 active.add(role)
         if not suppress:
@@ -284,11 +381,14 @@ class Inputs:
         def approach(current, target, rate):
             return current + max(-rate * dt, min(rate * dt, target - current))
 
-        target = int(bool(keys[4] or keys[80])) - int(bool(keys[7] or keys[79]))
+        def pressed(role):
+            return any(keys[code] for code in self.key_codes[role])
+
+        target = int(pressed("left")) - int(pressed("right"))
         self.key_steer = approach(self.key_steer, target, 2.5 if target else 4.5)
-        self.key_gas = approach(self.key_gas, float(bool(keys[26] or keys[82])), 4.0)
+        self.key_gas = approach(self.key_gas, float(pressed("throttle")), 4.0)
         self.key_brake = approach(
-            self.key_brake, float(bool(keys[22] or keys[81] or keys[44])), 7.0
+            self.key_brake, float(pressed("brake")), 7.0
         )
         hardware = {"steer": 0.0, "throttle": 0.0, "brake": 0.0}
         pad = self.devices.pad
@@ -307,6 +407,7 @@ class Inputs:
                 else 0.0
             )
         return {
+            **self.extras,
             "steer_deg": (
                 self.key_steer if abs(self.key_steer) > 0.001 else hardware["steer"]
             )
@@ -318,19 +419,10 @@ class Inputs:
         }
 
     def save(self):
-        self.profile.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.profile.with_name(self.profile.name + f".{os.getpid()}.tmp")
-        tmp.write_text(
-            json.dumps(
-                {
-                    "axes": {r: asdict(b) for r, b in self.bindings.items()},
-                    "buttons": self.buttons,
-                },
-                indent=2,
-            )
-            + "\n"
-        )
-        tmp.replace(self.profile)
+        updates = {"axes": {role: asdict(b) for role, b in self.bindings.items()}}
+        if self.cli_buttons:
+            updates["buttons"] = self.buttons
+        update_profile(self.profile, updates)
 
 
 class Calibration:

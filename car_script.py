@@ -1,0 +1,115 @@
+"""Bridge a local data/script.lua to one fixed-step player's physics and HUD."""
+import math
+from pathlib import Path
+
+from lupa.lua54 import LuaError, LuaRuntime
+
+from garage_setup import read_ini
+
+
+def read_package(data_dir):
+    """Provide Lua with text resources belonging to this car, without filesystem APIs."""
+    sources, configs = {}, {}
+    root = data_dir.resolve()
+    total = 0
+    for path in sorted(root.iterdir()):
+        suffix = path.suffix.lower()
+        if suffix not in (".ini", ".lua") or not path.is_file() or not path.resolve().is_relative_to(root):
+            continue
+        size = path.stat().st_size
+        total += size
+        if size > 4 * 1024**2 or total > 32 * 1024**2:
+            raise ValueError("Car script package exceeds the text resource limit")
+        if suffix == ".lua":
+            sources[path.stem] = path.read_text(encoding="utf-8-sig", errors="replace")
+        else:
+            configs[path.name.lower()] = read_ini(path)
+    return sources, configs
+
+
+def positive(ini, section, key, fallback):
+    raw = ini.get(section, {}).get(key, "")
+    try:
+        number = float(raw)
+    except ValueError:
+        return fallback
+    return number if math.isfinite(number) and number > 0 else fallback
+
+
+class CarScript:
+    def __init__(self, data_dir, parameters):
+        self.params = parameters
+        sources, configs = read_package(data_dir)
+        tyres = configs.get("tyres.ini", {})
+        suspension = configs.get("suspensions.ini", {})
+        self.radii = tuple(positive(tyres, axle, "RADIUS", 0.30)
+                           for axle in ("FRONT", "FRONT", "REAR", "REAR"))
+        self.tracks = tuple(positive(suspension, axle, "TRACK", 1.5) for axle in ("FRONT", "REAR"))
+        self.vm = LuaRuntime(register_eval=False, register_builtins=False,
+                             max_memory=64 * 1024**2)
+        try:
+            self.advance = self.vm.execute(Path(__file__).with_suffix(".lua").read_text(),
+                                           self.vm.table_from(sources),
+                                           self.vm.table_from(configs, recursive=True))
+        except LuaError as error:
+            raise ValueError(f"Cannot initialize car physics script: {error}") from error
+        self.message = None
+        self.events = {}
+        self.wheel_torques = (0., 0., 0., 0.)
+
+    def update(self, state, command, dt, ground, in_pit, initializing=False):
+        p = self.params
+        steer = command.get("steer_deg", 0.)
+        gas = command.get("throttle", 0.) if command.get("enabled", True) else 0.
+        brake, gear = command.get("brake", 0.), command.get("gear", 1)
+        sn, cs = math.sin(state.heading), math.cos(state.heading)
+        def vec(x, y, z):
+            return dict(x=x, y=y, z=z)
+        car = dict(steer=-steer, gas=gas, brake=brake, gear=gear, brakeBias=p.brake_front_fraction,
+                   isInPit=in_pit, speedKmh=state.speed_kmh,
+                   extraA=bool(command.get("extra_a")), extraC=bool(command.get("extra_c")),
+                   extraD=bool(command.get("extra_d")))
+        physics = dict(dt=dt, gas=gas, brake=brake, gear=gear,
+                       localVelocity=vec(state.vy_mps, 0, state.vx_mps),
+                       localAngularVelocity=vec(0, state.yaw_rate, 0),
+                       gForces=vec(state.acceleration_body_y_g, 0, state.acceleration_body_x_g),
+                       position=vec(state.x, ground, state.z), look=vec(sn, 0, cs),
+                       side=vec(cs, 0, -sn), up=vec(0, 1, 0))
+        wheels = {}
+        for i, radius in enumerate(self.radii):
+            front = i < 2
+            lateral = self.tracks[i // 2] * (.5 if i % 2 == 0 else -.5)
+            longitudinal = p.wheelbase_m * ((1 if front else 0) - p.front_weight_fraction)
+            angle = math.radians(steer / p.steering_ratio) if front else 0.
+            sa, ca = math.sin(angle), math.cos(angle)
+            roll = state.vx_mps - lateral * state.yaw_rate
+            side_speed = state.vy_mps + longitudinal * state.yaw_rate
+            spin = (roll * ca + side_speed * sa) / radius
+            fx = state.wheel_longitudinal_force_n[i]
+            fy = state.wheel_lateral_force_n[i]
+            wheel_heading = state.heading + angle
+            ws, wc = math.sin(wheel_heading), math.cos(wheel_heading)
+            wheels[i] = dict(angularSpeed=spin, tyreRadius=radius, load=state.wheel_load_n[i],
+                             fx=-(fx * ca + fy * sa), fy=fy * ca - fx * sa,
+                             slipAngle=angle - math.atan2(side_speed, max(abs(roll), .5)),
+                             contactPoint=vec(state.x + sn*longitudinal + cs*lateral, ground,
+                                              state.z + cs*longitudinal - sn*lateral),
+                             contactNormal=vec(0, 1, 0), side=vec(wc, 0, -ws), look=vec(ws, 0, wc))
+        frame = dict(time=state.time_s, car=car, physics=physics, wheels=wheels)
+        try:
+            output = self.advance(self.vm.table_from(frame, recursive=True), initializing)
+            msg = output.message
+            self.message = (str(msg.title)[:160], str(msg.text)[:1024], msg.kind == "illegal") if msg else None
+            self.events = {name: dict(packet.items()) for name, packet in output.events.items()}
+            self.wheel_torques = tuple(output.torques[i] for i in range(4))
+            if not (output.electric or output.disconnected):
+                return {}
+            torque = list(self.wheel_torques)
+            if not output.disconnected:
+                base = gas * gear * p.drive_force_n
+                for i, radius in enumerate(self.radii):
+                    share = p.drive_front_fraction if i < 2 else 1 - p.drive_front_fraction
+                    torque[i] += .5 * base * share * radius
+            return dict(wheel_torques=tuple(torque), wheel_radii=self.radii, wheel_tracks=self.tracks)
+        except (LuaError, UnicodeError) as error:
+            raise ValueError(f"Car physics script: {str(error).splitlines()[0]}") from error
