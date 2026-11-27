@@ -69,6 +69,27 @@ class AcParameterTests(unittest.TestCase):
             self.assertAlmostEqual(length, 0.4, places=7)
         self.assertEqual(linkage_curve(controls, {}), {})
 
+    def test_tyre_constants_and_caster_camber_from_authored_data(self):
+        self.write("tyres.ini", "[FRONT]\nRATE=150000\nPRESSURE_SPRING_GAIN=5500\n"
+                   "RADIUS_ANGULAR_K=.01\nBRAKE_DX_MOD=-.03\nCX_MULT=1.2\nCAMBER_GAIN=.1")
+        self.write("suspensions.ini", "[FRONT]\nSTATIC_CAMBER=-1.2\n"
+                   "WBTYRE_TOP=0,.2,-.03\nWBTYRE_BOTTOM=0,-.2,0\n"
+                   "WBTYRE_STEER=0,0,.1\nWBCAR_STEER=.4,0,.1")
+        self.write("car.ini", "[CONTROLS]\nSTEER_LOCK=40\nSTEER_RATIO=1\nLINEAR_STEER_ROD_RATIO=.001")
+        spec = vehicle_configuration(self.root)
+        self.assertEqual(spec["front_tyre_rate_n_per_m"], 150000.)
+        self.assertAlmostEqual(spec["front_tyre_radius_growth_m_per_rad_s"], .00001)
+        self.assertEqual(spec["front_tyre_brake_dx_mod"], -.03)
+        self.assertEqual(spec["front_tyre_cx_mult"], 1.2)
+        self.assertEqual(spec["front_tyre_pressure_spring_gain"], 5500.)
+        curve = spec["steering_camber_curve"]
+        self.assertAlmostEqual(curve[len(curve)//2][1], math.radians(-1.2))
+        self.assertEqual(curve[0][1], curve[-1][2])
+        self.assertLess(curve[-1][2], curve[-1][1])
+        offset = vehicle_configuration(self.root, {"front_static_camber_deg": -2.5})["steering_camber_curve"]
+        self.assertAlmostEqual(offset[len(offset)//2][1], math.radians(-2.5))
+        self.assertAlmostEqual(offset[-1][1] - offset[-1][2], curve[-1][1] - curve[-1][2])
+
     def test_mass_centre_inertia_and_brakes_use_distinct_mass_elements(self):
         self.write(
             "car.ini",

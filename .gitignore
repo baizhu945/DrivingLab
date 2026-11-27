@@ -71,3 +71,10 @@
 !/test_car_media.py
 !/test_car_mixer.py
 !/test_bank_audio.py
+!/session_conditions.py
+!/test_session_conditions.py
+!/scene_lighting.py
+!/driver_rig.py
+!/test_driver_rig.py
+!/instrument_panel.py
+!/test_instrument_panel.py

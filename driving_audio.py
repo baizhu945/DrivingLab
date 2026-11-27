@@ -1,6 +1,7 @@
 """Play the selected vehicle's local audio through a queued native SDL device."""
 import ctypes as C
 import math
+from pathlib import Path
 import queue
 import struct
 import sys
@@ -8,9 +9,10 @@ import threading
 
 import numpy as np
 
-from bank_audio import load_bank
+from bank_audio import load_bank, load_common_bank
 from car_media import CarMedia
 from car_mixer import CarMixer
+from csp_config import sections
 
 
 RATE = 48000
@@ -58,7 +60,34 @@ class AudioDevice:
         self.QuitSubSystem(0x10)
 
 
-def audio_parameters(sim):
+def playback_settings(root):
+    settings = {}
+    if root is not None:
+        root = Path(root)
+        cfg = root/"ac-audio.ini"
+        controls = root/"ac-controls.ini"
+        try:
+            if not cfg.is_file() and controls.is_symlink() and controls.resolve().name.lower() == "controls.ini":
+                cfg = controls.resolve().with_name("audio.ini")
+            settings = dict(sections(cfg))
+        except OSError:
+            pass
+    levels = {}
+    for key in ("MASTER", "ENGINE", "TYRES", "WIND", "SURFACES"):
+        try:
+            value = float(settings.get("LEVELS", {})[key])
+            if math.isfinite(value):
+                levels[key] = min(1., max(0., value))
+        except (ValueError, KeyError):
+            pass
+    try:
+        entry = float(settings.get("SKIDS", {}).get("ENTRY_POINT", 100))/100
+    except ValueError:
+        entry = 1.
+    return levels, max(0., min(2., entry)) if math.isfinite(entry) else 1.
+
+
+def audio_parameters(sim, skid_entry=1.):
     st = sim.state
     radii = sim.vehicle.radii
     spins = st.wheel_angular_speed_rad_s
@@ -72,13 +101,17 @@ def audio_parameters(sim):
         # With a disconnected virtual engine, wheel angular speed is the known shaft signal.
         # A car-specific motor reduction cannot be inferred from arbitrary Lua channels.
         rpm = shaft * (60 / math.tau)
-    slip = max(max(abs(s) for s in st.wheel_slip_ratio),
-               max(abs(s) for s in st.wheel_slip_angle_rad))
+    slip = max((value for value, load in zip(st.wheel_normalized_slip, st.wheel_load_n)
+                if load > 0), default=0.)
     regenerative = (sim.car_script is not None and
                     sum(t * w for t, w in zip(sim.car_script.wheel_torques, spins)) < 0)
-    return dict(rpms=rpm, throttle=st.throttle_pct / 100, brake=st.brake_pct / 100,
+    surfaces = {}
+    for (name, pitch), load in zip(getattr(st, "wheel_surface_sounds", ()), st.wheel_load_n):
+        if name and load > 0:
+            surfaces[name, pitch] = surfaces.get((name, pitch), 0.) + .25
+    return dict(surfaces=surfaces, air_pressure=1., inflation=1., rpms=rpm, throttle=st.throttle_pct / 100, brake=st.brake_pct / 100,
                 speed=st.speed_kmh, drivetrain_speed=wheel_speed, electric=float(electric),
-                skid=min(1., slip), load=st.throttle_pct / 100,
+                skid=min(1., max(0., slip-skid_entry)), load=st.throttle_pct / 100,
                 gear=getattr(st, "transmission_gear", st.gear)) | {
                     "rec brake": st.brake_pct / 100 if regenerative else 0.}
 
@@ -90,12 +123,14 @@ class DrivingAudio:
         self.notice = ""
         self._reported = set()
         self.device = self.thread = self.media_scripts = None
-        self.volume = volume / 100
+        self.levels, self.skid_entry = playback_settings(getattr(sim, "root", None))
+        self.volume = volume / 100 * self.levels.get("MASTER", 1.)
         self.commands = queue.SimpleQueue()
         self.stopping = threading.Event()
         self.wake = threading.Event()
-        self.state = (audio_parameters(sim), camera == "cockpit", False)
+        self.state = (audio_parameters(sim, self.skid_entry), camera == "cockpit", False)
         self.last_gear = self.state[0]["gear"]
+        self.contact_hold_s = 0.
         if self.volume == 0 or self.car_dir is None:
             return
         self.media_scripts = CarMedia(self.car_dir)
@@ -106,13 +141,18 @@ class DrivingAudio:
         except (OSError, ValueError, struct.error) as exc:
             self.report(f"车辆声音库：{exc}")
             bank = None
-        if bank is None and not self.media_scripts.scripts:
+        try:
+            shared = load_common_bank(self.car_dir, getattr(sim, "root", None))
+        except (OSError, ValueError, struct.error) as exc:
+            self.report(f"赛道声音库：{exc}")
+            shared = None
+        if bank is None and shared is None and not self.media_scripts.scripts:
             if not self.notice:
                 self.report("此车没有可播放的声音资源")
             return
         try:
             self.device = AudioDevice(sdl)
-            self.mixer = CarMixer(bank, report=self.report)
+            self.mixer = CarMixer(bank, report=self.report, shared=shared, levels=self.levels)
         except (RuntimeError, OSError, ValueError) as exc:
             self.report(f"无法打开音频设备：{exc}")
             if self.device:
@@ -133,7 +173,17 @@ class DrivingAudio:
         if self.thread is None or self.stopping.is_set():
             return
         inside = camera == "cockpit"
-        params = audio_parameters(sim)
+        params = audio_parameters(sim, self.skid_entry)
+        # Save short impacts on the physics thread; the audio worker need not
+        # observe the exact simulation tick. Small contact gaps share one scrape.
+        impact_speed = getattr(sim.state, "collision_speed_mps", 0.) * 3.6
+        if getattr(sim.state, "track_contact", False):
+            if self.contact_hold_s <= 0 and impact_speed > 0:
+                self.commands.put(("impact", impact_speed))
+            self.contact_hold_s = .06
+        else:
+            self.contact_hold_s = max(0., self.contact_hold_s - sim.dt)
+        params["scraping"] = self.contact_hold_s > 0
         self.state = (params, inside, False)
         if params["gear"] != self.last_gear:
             self.commands.put(("shift", (params["gear"] > self.last_gear, inside)))
@@ -156,8 +206,9 @@ class DrivingAudio:
             return
         self.media_scripts.close()
         self.media_scripts = CarMedia(self.car_dir)
-        self.state = (audio_parameters(sim), camera == "cockpit", False)
+        self.state = (audio_parameters(sim, self.skid_entry), camera == "cockpit", False)
         self.last_gear = self.state[0]["gear"]
+        self.contact_hold_s = 0.
         self.commands.put(("reset", None))
         self.wake.set()
 
@@ -177,6 +228,8 @@ class DrivingAudio:
                         dev.ClearQueuedAudio(dev.id)
                     elif kind == "media":
                         self.mixer.media(value)
+                    elif kind == "impact":
+                        self.mixer.impact(value)
                     else:
                         self.mixer.shift(*value)
                 if paused:

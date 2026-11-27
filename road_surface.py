@@ -8,9 +8,11 @@ import numpy as np
 class RoadSurface:
     cell_size = 12.0
 
-    def __init__(self, meshes, definitions):
+    def __init__(self, meshes, definitions, sounds=None):
         keys = sorted(definitions, key=len, reverse=True)
-        triangles, grips = [], []
+        triangles, materials = [], []
+        self.sounds = [(sounds or {}).get(key, ("", 1.)) for key in keys]
+        grip_table = np.array([definitions[key] for key in keys])
         for name, vertices, faces in meshes:
             suffix = name.lstrip("0123456789").upper()
             key = next((k for k in keys if suffix.startswith(k)), None)
@@ -18,7 +20,7 @@ class RoadSurface:
                 continue
             mesh = vertices[faces]
             triangles.append(mesh)
-            grips.append(np.full(len(mesh), definitions[key]))
+            materials.append(np.full(len(mesh), keys.index(key), dtype=np.int32))
         self.cells = {}
         self.wide = np.empty(0, dtype=np.intp)
         if not triangles:
@@ -30,7 +32,8 @@ class RoadSurface:
         # Ignore degenerate faces and near-vertical barriers.
         valid = abs(normal[:,1]) > np.maximum(1e-10, .2*np.linalg.norm(normal,axis=1))
         tri, ab, ac, normal = tri[valid], ab[valid], ac[valid], normal[valid]
-        self.grip = np.concatenate(grips)[valid]
+        self.material = np.concatenate(materials)[valid]
+        self.grip = grip_table[self.material]
         self.origin = tri[:,0]
         denom = -normal[:,1]
         self.bary_u = np.column_stack((ac[:,2], -ac[:,0])) / denom[:,None]
@@ -49,7 +52,7 @@ class RoadSurface:
         self.wide = np.array(wide, dtype=np.intp)
         self.cells = {cell: np.array(ids+wide, dtype=np.intp) for cell, ids in buckets.items()}
 
-    def sample(self, x, z, reference_y):
+    def sample(self, x, z, reference_y, with_sound=False):
         ids = self.cells.get((math.floor(x/self.cell_size), math.floor(z/self.cell_size)), self.wide)
         if not len(ids):
             return None
@@ -68,4 +71,6 @@ class RoadSurface:
         closest = y[np.argmin(abs(y-reference_y))]
         layer = np.flatnonzero(abs(y-closest) < .3)
         local = layer[np.argmax(y[layer])]
-        return float(y[local]), float(self.grip[hits[local]]), *map(float,slopes[local])
+        hit = hits[local]
+        contact = (float(y[local]), float(self.grip[hit]), *map(float, slopes[local]))
+        return (*contact, self.sounds[self.material[hit]]) if with_sound else contact

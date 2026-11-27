@@ -102,3 +102,41 @@ class MixerTests(unittest.TestCase):
             mix.media([MediaEvent("play",2,path,1.,True)])
             mix.reset()
             self.assertFalse(mix.render(512,{},False).any())
+
+    def test_track_events_use_their_own_bank_and_authored_impact_lanes(self):
+        shared = Bank({"collisions/track/hit": [sample(1, impact_speed=(4, 20)),
+                                                sample(2, impact_speed=(20, 70))],
+                       "surfaces/kerb": [sample(3)]})
+        car = Bank({"wheel": [sample(1)]})
+        mix = CarMixer(car, shared=shared)
+        still = parameters() | dict(speed=0., drivetrain_speed=0.)
+        mix.impact(3.9)
+        self.assertFalse(mix.render(1024, still, True).any())
+        mix.impact(12.)
+        self.assertTrue(mix.render(1024, still, True).any())
+        mix.impact(60.)
+        mix.render(1024, parameters(), True)
+        self.assertEqual(shared.loads, [1, 2])
+        self.assertEqual(car.loads, [1])
+        self.assertEqual(len([k for k in mix.voices if k[0]=="cue"]), 2)
+        driving = parameters() | {"surfaces": {("kerb", 1.3): .5}}
+        mix.render(1024, driving, True)
+        voice = mix.voices[(("surfaces/kerb", 1.3), 0)]
+        self.assertAlmostEqual(voice.target, .45)
+        self.assertAlmostEqual(voice.pitch, 1.3)
+        mix.render(2048, still, True)
+        self.assertFalse(any(v is voice for v in mix.voices.values()))
+
+    def test_shared_loop_can_be_overridden_by_vehicle_and_releases(self):
+        shared = Bank({"collisions/track/scrape": [sample(2)]})
+        car = Bank({"collisions/track/scrape": [sample(1)]})
+        mix = CarMixer(car, shared=shared)
+        self.assertTrue(mix.render(2048, parameters() | {"scraping": True}, False).any())
+        self.assertEqual((car.loads, shared.loads), ([1], []))
+        self.assertFalse(mix.render(2048, parameters(), True)[-100:].any())
+
+    def test_chase_uses_driving_camera_squeal_and_external_motor(self):
+        bank = Bank({"skid_int": [sample(1)], "skid_ext": [sample(2)], "engine_ext": [sample(3)]})
+        mixer = CarMixer(bank)
+        mixer.render(1024, parameters() | {"skid": 1.}, False)
+        self.assertCountEqual(bank.loads, [1, 3])

@@ -47,11 +47,12 @@ class BankSample:
     automation: tuple = ()
     loop_start: int | None = None
     loop_end: int | None = None
+    autopitch: tuple = ()
 
     @property
     def has_pitch_automation(self):
-        return any(a.property == 1 and len(set(y for _, y in a.points)) > 1
-                   for a in self.automation)
+        return bool(self.autopitch) or any(a.property == 1 and len(set(y for _, y in a.points)) > 1
+                                           for a in self.automation)
 
     def levels(self, parameters):
         """Linearized Studio property curves; returns linear gain and frequency ratio."""
@@ -67,7 +68,10 @@ class BankSample:
                 pitch += value
             else:
                 fade *= max(0., min(1., value))
-        return fade * 10.**(max(-100., min(24., db))/20), 2.**(max(-72., min(72., pitch))/12)
+        ratio = 2.**(max(-72., min(72., pitch))/12)
+        for name, root in self.autopitch:
+            ratio *= max(0., parameters.get(name, root)) / root
+        return fade * 10.**(max(-100., min(24., db))/20), ratio
 
 
 def _chunks(data, start=0, end=None):
@@ -207,10 +211,11 @@ def _event_names(manifest):
     if manifest.is_file():
         with manifest.open(encoding='utf-8-sig', errors='replace') as f:
             for row in f:
-                match = re.fullmatch(r'\s*\{([0-9a-fA-F-]{36})\}\s+event:/cars/[^/]+/([^/\s]+)\s*', row)
+                match = re.fullmatch(r'\s*\{([0-9a-fA-F-]{36})\}\s+event:/'
+                                     r'(?:cars/[^/]+/([^/\s]+)|(collisions/track/(?:hit|scrape)|surfaces/[^/\s]+))\s*', row)
                 if match:
                     try:
-                        result[uuid.UUID(match[1]).bytes_le] = match[2].casefold()
+                        result[uuid.UUID(match[1]).bytes_le] = (match[2] or match[3]).casefold()
                     except ValueError:
                         continue
     return result
@@ -304,7 +309,9 @@ def _layers(project, names, event_names, descriptors):
                     if math.isfinite(start) and math.isfinite(length) and length>0:
                         ranges[param] = start, start+length
 
-    def samples(ident, conditions, db, pitch, ancestry, inherited_curves=()):
+    buses = {**obj[b'GBUS'], **obj[b'MBUS']}
+
+    def samples(ident, conditions, db, pitch, ancestry, inherited_curves=(), routed=frozenset(), autopitch=()):
         if ident in ancestry or len(ancestry) > 16:
             return
         ancestry = ancestry | {ident}
@@ -314,19 +321,31 @@ def _layers(project, names, event_names, descriptors):
         if not math.isfinite(gain) or not math.isfinite(tune):
             return
         automation = list(inherited_curves) + curves[ident]
+        # Studio embeds its AutopitchModulator parameter and root in the V1
+        # instrument descriptor. Parameter regions only govern eligibility.
+        if len(settings) >= 73:
+            pname = _parameter_name(obj, settings[53:69])
+            root, = struct.unpack_from('<f', settings, 69)
+            if pname and math.isfinite(root) and root > 0:
+                autopitch += ((pname, root),)
         # Instruments route through group buses to the event master. Studio serializes
         # bus links after a variable-size descriptor, so resolve only known bus GUIDs.
-        bus = next((g for _,g in _refs(settings, obj[b'GBUS'])), None)
-        visited = set()
+        bus = next((g for _,g in _refs(settings, buses)), None)
+        visited = set(routed)
         while bus is not None and bus not in visited:
             visited.add(bus)
             automation.extend(curves[bus])
-            record = obj[b'GBUS'].get(bus,{}).get(b'GBSB',b'')
-            bus = next((g for _,g in _refs(record,obj[b'GBUS'],16)), None)
-            if bus is None:
-                master = next((g for _,g in _refs(record,obj[b'MBUS'],16)), None)
-                if master:
-                    automation.extend(curves[master])
+            bus_data = buses[bus]
+            # V1 Studio BUS records have a variable-length list of effects,
+            # then a size-prefixed pair of base faders (dB and semitones).
+            raw = bus_data.get(b'BUS ', b'')
+            if len(raw) >= 18 and raw[-18:-16] == b'\x08\x00':
+                group_gain, group_pitch = struct.unpack_from('<ff', raw, len(raw)-16)
+                if math.isfinite(group_gain) and math.isfinite(group_pitch):
+                    db += group_gain
+                    pitch += group_pitch
+            record = bus_data.get(b'GBSB', b'')
+            bus = next((g for _,g in _refs(record, buses, 16)), None)
         db += gain
         pitch += tune
         if b'WAIB' in inst:
@@ -337,7 +356,7 @@ def _layers(project, names, event_names, descriptors):
                 if index<len(names):
                     first, end = descriptors[index].loop_start, descriptors[index].loop_end
                     yield BankSample(index+1,names[index],conditions,db,pitch,loop!=0,
-                                     tuple(automation),first,end)
+                                     tuple(automation),first,end,autopitch)
         elif b'EVIB' in inst:
             child = inst[b'EVIB'][16:32]
             for sub, ranges in placements.get(child, {}).items():
@@ -347,10 +366,10 @@ def _layers(project, names, event_names, descriptors):
                         lo, hi = max(lo,merged[key][0]), min(hi,merged[key][1])
                     merged[key] = lo,hi
                 if all(hi>=lo for lo,hi in merged.values()):
-                    yield from samples(sub,merged,db,pitch,ancestry,automation)
+                    yield from samples(sub,merged,db,pitch,ancestry,automation,visited,autopitch)
         elif b'PLST' in inst:
             for _, child in _refs(inst[b'PLST'], instruments):
-                yield from samples(child,conditions,db,pitch,ancestry,automation)
+                yield from samples(child,conditions,db,pitch,ancestry,automation,visited,autopitch)
 
     events = {}
     for owner, entries in placements.items():
@@ -430,6 +449,32 @@ class CarBank:
             raise ValueError(f"Could not decode FMOD subsong {sample.index}") from exc
 
 
+def _shared_dirs(car_dir, library_root=None):
+    paths = [Path(library_root)/'sfx'] if library_root else []
+    if car_dir:
+        paths.append(Path(car_dir).resolve().parent.parent/'sfx')
+    home = Path.home()
+    roots = [home/'.local/share/Steam', home/'.steam/steam']
+    if os.environ.get('XDG_DATA_HOME'):
+        roots.insert(0, Path(os.environ['XDG_DATA_HOME'])/'Steam')
+    paths.extend(root/'steamapps/common/assettocorsa/content/sfx' for root in roots)
+    return dict.fromkeys(path.resolve() for path in paths)
+
+
+def load_common_bank(car_dir, library_root=None):
+    for directory in _shared_dirs(car_dir, library_root):
+        path = directory/'common.bank'
+        if not path.is_file():
+            continue
+        guids = {key: name for key, name in _event_names(directory/'GUIDs.txt').items() if '/' in name}
+        if guids:
+            project, names, descriptors = _metadata(path)
+            events = _layers(project, names, guids, descriptors)
+            if events:
+                return CarBank(path, events, descriptors)
+    return None
+
+
 def load_bank(car_dir):
     """Select this car's own bank and map its event GUIDs to actual sample instruments."""
     if not car_dir:
@@ -446,13 +491,7 @@ def load_bank(car_dir):
             return None
         path = banks[0]
     project, names, descriptors = _metadata(path)
-    manifests = [sfx/'GUIDs.txt',car_dir.resolve().parent.parent/'sfx/GUIDs.txt']
-    steam_subpath = 'steamapps/common/assettocorsa/content/sfx/GUIDs.txt'
-    home = Path.home()
-    roots = [home/'.local/share/Steam', home/'.steam/steam']
-    if os.environ.get('XDG_DATA_HOME'):
-        roots.insert(0,Path(os.environ['XDG_DATA_HOME'])/'Steam')
-    manifests.extend(root/steam_subpath for root in roots)
+    manifests = [sfx/'GUIDs.txt', *(p/'GUIDs.txt' for p in _shared_dirs(car_dir))]
     event_names = {}
     for manifest in dict.fromkeys(p.resolve() for p in manifests):
         if not manifest.is_file():

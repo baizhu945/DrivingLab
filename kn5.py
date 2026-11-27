@@ -3,12 +3,18 @@ Transforms are serialized as DirectX row-vector matrices. Read user assets in pl
 """
 
 import io
+import re
 import struct
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
+
+
+# Track markers can have textured, visibly enabled proxy meshes beneath their
+# transform dummies. The original uses these for placement and timing only.
+TRACK_MARKER = re.compile(r"AC_(?:(?:START|PIT|HOTLAP_START)_\d+|TIME_\d+_[LR])", re.I)
 
 
 class Reader:
@@ -58,6 +64,16 @@ def cockpit_glazing(shader, names, blended):
 
 
 @dataclass(frozen=True)
+class SurfaceMaterial:
+    ambient: float = .4
+    diffuse: float = .6
+    specular: float = 0.
+    shininess: float = 16.
+    emissive: tuple = (0., 0., 0.)
+    alpha_ref: float = .4
+
+
+@dataclass(frozen=True)
 class MovingPart:
     kind: str
     wheel: int | None
@@ -93,16 +109,14 @@ def moving_part(name, transform, inherited):
 
 def load_kn5(
     filename, geometry=True, textured=False, texture_dir=None, material_overrides=None, *,
-    animate=False, physics_meshes=None, car_collider=False
+    animate=False, physics_meshes=None, car_collider=False, rig=None, node_parts=None
 ):
     """Read ordinary static KN5 meshes and node transforms; optional diffuse UV/skin."""
     r = Reader(Path(filename))
     mats, textures, images, meshes, nodes = [], {}, {}, [], {}
-    overrides = (
-        {p.name.casefold(): p for p in Path(texture_dir).iterdir() if p.is_file()}
-        if texture_dir and Path(texture_dir).is_dir()
-        else {}
-    )
+    layers = texture_dir if isinstance(texture_dir, (tuple, list)) else (texture_dir,)
+    overrides = {p.name.casefold(): p for directory in layers if directory and Path(directory).is_dir()
+                 for p in Path(directory).iterdir() if p.is_file()}
     info = dict(static=0, skinned=0, triangles=0)
     try:
         if r.read(6) != b"sc6969":
@@ -127,7 +141,9 @@ def load_kn5(
             for _ in range(r.u32(4096)):
                 key = r.string()
                 values = r.read(40)
-                if key in ("ksAmbient", "ksDiffuse"):
+                if key == "ksEmissive":
+                    coefficients[key] = struct.unpack_from("<3f", values, 12)
+                elif key in ("ksAmbient", "ksDiffuse", "ksSpecular", "ksSpecularEXP", "ksAlphaRef"):
                     coefficients[key] = struct.unpack_from("<f", values)[0]
             coefficients.update((material_overrides or {}).get(name, {}))
             slots = {}
@@ -150,34 +166,46 @@ def load_kn5(
                     color,
                     image,
                     bool(alpha) or "alphatest" in shader.lower(),
-                    (
-                        coefficients.get("ksAmbient", 0.4),
-                        coefficients.get("ksDiffuse", 0.6),
+                    SurfaceMaterial(
+                        coefficients.get("ksAmbient", .4), coefficients.get("ksDiffuse", .6),
+                        coefficients.get("ksSpecular", 0.), coefficients.get("ksSpecularEXP", 16.),
+                        coefficients.get("ksEmissive", (0., 0., 0.)), coefficients.get("ksAlphaRef", .4),
                     ),
                     shader, blend_mode,
                 )
             )
         textures.clear()
 
-        def visit(parent, enabled, depth, part=None, movable=False):
+        def visit(parent, enabled, depth, part=None, movable=False, dummy=None, hide_inside=False):
             if depth > 180:
                 raise ValueError("KN5 scene graph is too deep")
             kind, name, count = r.u32(3), r.string(), r.u32(100000)
             movable = movable or name.upper().startswith("AC_POBJECT_")
-            active = bool(r.read(1)[0]) and enabled
+            active = bool(r.read(1)[0]) and enabled and not TRACK_MARKER.fullmatch(name)
+            if rig is not None and name.casefold() in rig.hidden:
+                hide_inside = True
             if kind == 1:
-                parent = np.frombuffer(r.read(64), dtype="<f4").reshape(4, 4) @ parent
+                local = np.frombuffer(r.read(64), dtype="<f4").reshape(4, 4)
+                if rig is not None:
+                    rig.nodes[name] = (dummy, local)
+                    dummy = name
+                parent = local @ parent
                 if not np.isfinite(parent).all():
                     raise ValueError("Invalid node matrix")
                 nodes[name] = parent.copy()
                 if animate:
                     part = moving_part(name, parent, part)
+                    if node_parts is not None and part is not None:
+                        node_parts[name] = part
             elif kind in (2, 3):
-                _, visible, transparent = r.read(3)
+                cast_shadows, visible, transparent = r.read(3)
+                bones = []
                 if kind == 3:
                     for _ in range(r.u32(8192)):
-                        r.string()
-                        r.read(64)
+                        bone_name = r.string()
+                        matrix = r.read(64)
+                        if rig is not None:
+                            bones.append((bone_name, np.frombuffer(matrix, dtype="<f4").reshape(4, 4)))
                 n = r.u32(2000000)
                 stride = 44 if kind == 2 else 76
                 physical = (physics_meshes is not None and kind == 2 and not movable
@@ -196,7 +224,7 @@ def load_kn5(
                     r.read(16)
                     renderable = bool(r.read(1)[0])
                 info["static" if kind == 2 else "skinned"] += 1
-                render = geometry and kind == 2 and active and visible and renderable and near <= 0.01
+                render = geometry and (kind == 2 or rig is not None) and active and visible and renderable and near <= 0.01
                 if (physical or render) and n and indices.size:
                     if indices.size % 3 or int(indices.max()) >= n:
                         raise ValueError(f"Invalid mesh: {name}")
@@ -239,15 +267,22 @@ def load_kn5(
                                 np.frombuffer(raw, dtype="<f4").reshape(n, stride // 4)[:, 6:8],
                                 dtype=np.float32,
                             )
-                        mesh += (uv, image if textured else None, alpha, lighting, glazing)
-                    if animate:
-                        mesh += (part,)
+                        mesh += (uv, image if textured else None, alpha, lighting, glazing or hide_inside)
+                        local_normals = np.frombuffer(raw, dtype="<f4").reshape(n, stride // 4)[:, 3:6]
+                        # A row-vector normal uses the inverse transpose; pinv also
+                        # handles flattened helper matrices in third-party scenes.
+                        normals = np.ascontiguousarray(
+                            local_normals @ np.linalg.pinv(parent[:3, :3]).T, dtype=np.float32)
+                        mesh += (part, normals, bool(cast_shadows), blend_mode)
+                    if rig is not None:
+                        stream = np.frombuffer(raw, dtype="<f4").reshape(n, stride // 4)
+                        rig.bind(dummy, bones, stream)
                     meshes.append(mesh)
                     info["triangles"] += len(tris)
             else:
                 raise ValueError(f"Unknown node type {kind}")
             for _ in range(count):
-                visit(parent, active, depth + 1, part, movable)
+                visit(parent, active, depth + 1, part, movable, dummy, hide_inside)
 
         visit(np.eye(4, dtype=np.float32), True, 0)
         return meshes, nodes, info

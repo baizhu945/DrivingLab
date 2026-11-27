@@ -1,6 +1,8 @@
 -- Each instance has its own API namespace, module cache and callbacks.
 local host, entry, carID, carName, documents = ...
 local env, script, car, sim = {}, {}, {}, {dt=0, isLive=true}
+car.wheels = {}
+for i=0,3 do car.wheels[i] = {} end
 local subscriptions, releases, loaded, loading = {}, {}, {}, {}
 local handles = setmetatable({}, {__mode='k'})
 
@@ -163,7 +165,14 @@ windows={}
 local actions={}
 local function frame(dt, fields)
   sim.dt=dt
-  if fields then for k,v in pairs(fields) do car[k]=v end end
+  if fields then
+    for k,v in pairs(fields) do
+      if k~='wheels' then car[k]=v end
+    end
+    for i=0,3 do
+      for k,v in pairs(fields.wheels[i]) do car.wheels[i][k]=v end
+    end
+  end
   env.car=car
 end
 function actions.init(fields)

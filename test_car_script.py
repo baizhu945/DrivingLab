@@ -1,5 +1,6 @@
 """Drive a synthetic car script through the normal fixed-step simulation."""
 import tempfile
+import math
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -54,6 +55,37 @@ class CarScriptTests(unittest.TestCase):
         self.assertEqual(sim.state.speed_kmh, 0)
         self.assertFalse(sim.car_script.events)
         self.assertIsNone(sim.car_script.message)
+
+    def test_physics_and_public_wheel_angle_units_and_pressure(self):
+        sim = self.create_session("""
+            function script.update(dt)
+              local w = ac.accessCarPhysics().wheels[0]
+              local public = ac.getCar(0).wheels[0]
+              cached = cached or public
+              assert(public == cached and public.contactNormal.y > 0)
+              ac.broadcastSharedEvent('wheel', {alpha=w.slipAngle, degrees=public.slipAngle,
+                load=w.load, publicLoad=public.load, pressure=public.tyrePressure})
+            end
+        """)
+        for _ in range(80):
+            sim.step(dict(steer_deg=65., throttle=.4, brake=0.))
+        row = sim.car_script.events["wheel"]
+        self.assertGreater(abs(row["alpha"]), 1e-5)
+        self.assertAlmostEqual(row["degrees"], math.degrees(row["alpha"]))
+        self.assertEqual(row["load"], row["publicLoad"])
+        self.assertEqual(row["pressure"], 0.)
+
+    def test_display_controller_channels_are_finite_and_zero_based(self):
+        sim = self.create_session("""
+            function script.update(dt)
+              local a = ac.accessCarPhysics().controllerInputs
+              a[0],a[255],a[256],a[-1],a[1],a[2],a[3] = 0,1,55,66,'hello',0/0,math.huge
+            end
+        """)
+        sim.step(dict(steer_deg=0., throttle=0., brake=1.))
+        self.assertEqual(sim.car_script.controller_inputs, {0: 0., 255: 1.})
+        sim.reset()
+        self.assertEqual(sim.car_script.controller_inputs, {})
 
     def test_unsupported_script_reports_failure_and_falls_back(self):
         sim = self.create_session("function script.update(dt) ac.unimplemented() end")

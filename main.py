@@ -15,6 +15,7 @@ from controls import CSVDriver, ExternalDriver, PythonDriver
 from kn5 import load_kn5
 from lap_timing import DeclaredPenalties, LapTiming
 from session_apps import SessionApps
+from session_conditions import Conditions, matched_race, selected_skin
 from track_rules import TrackRules
 from track import Track
 from vehicle import GRAVITY, Vehicle
@@ -27,13 +28,21 @@ class Simulation:
         self.dt = 1 / args.hz
         spawn = None if args.spawn in ("track", "recorded") else args.spawn
         self.track = Track(args.track_dir, geometry=not args.headless, spawn=spawn)
-        self.car_mesh = []
+        self.root = ContentLibrary(getattr(args, "library_root", None)).root
+        car_dir = args.mesh.parent if args.mesh else None
+        race = matched_race(self.root, car_dir, args.track_dir)
+        self.skin_dir = selected_skin(car_dir, race)
+        self.car_mesh, self.car_nodes, self.car_node_parts = [], {}, {}
         if args.mesh and not args.headless:
-            self.car_mesh = load_kn5(args.mesh, textured=True, texture_dir=args.textures, animate=True)[0]
+            base_textures = car_dir / "texture"
+            layers = [base_textures, self.skin_dir]
+            if args.textures and args.textures != base_textures:
+                layers.append(args.textures)
+            self.car_mesh, self.car_nodes, _ = load_kn5(
+                args.mesh, textured=True, texture_dir=layers, animate=True, node_parts=self.car_node_parts)
             if not self.car_mesh:
                 raise ValueError(f"车辆模型中没有可绘制的静态网格：{args.mesh.name}")
         from garage_setup import vehicle_configuration
-        car_dir = args.mesh.parent if args.mesh else None
         self.vehicle = Vehicle(config=vehicle_configuration(car_dir, args.vehicle_config), dt=self.dt)
         self.collision_body = (CollisionBody.from_car(car_dir, self.vehicle.parameters)
                                if self.track.obstacles else None)
@@ -44,7 +53,8 @@ class Simulation:
         self.steer_lock_deg = self.vehicle.steer_lock
         self.csv = CSVDriver(args.csv) if args.csv else None
         self.use_scripted_input = bool(self.csv or args.controller or args.external)
-        self.root = ContentLibrary(getattr(args, "library_root", None)).root
+        self.conditions = Conditions.for_session(self.root, car_dir, args.track_dir, getattr(args, "conditions", None), race)
+        self.conditions.apply(self.vehicle)
         self.car_dir = car_dir
         if args.mesh:
             car_key = args.mesh.name if car_dir == self.root / "cars" else car_dir.name
@@ -122,7 +132,8 @@ class Simulation:
     def observe(self):
         s = self.state
         progress = self.track.progress(s.x, s.z)
-        grip, gradient, heights, normals = self.track.wheel_contacts(s, self.vehicle.parameters)
+        grip, gradient, heights, normals, s.wheel_surface_sounds = self.track.wheel_contacts(
+            s, self.vehicle.parameters, with_sound=True)
         self.vehicle.surface_grip = s.surface_grip = grip
         self.vehicle.road_gradient = s.road_gradient = gradient
         s.wheel_contact_height_m, s.wheel_contact_normal = heights, normals
@@ -183,6 +194,7 @@ class Simulation:
                 snapshot["acceleration_body_y_g"] += (snapshot["vy_mps"]-free_left) / (self.dt*GRAVITY)
         s = self.state = SimpleNamespace(**snapshot)
         s.collision_speed_mps = impact if impact is not None else 0.
+        s.track_contact = impact is not None
         if use_engine:
             s.engine_rpm = self.driveline.rpm
             s.transmission_gear = self.driveline.gear
@@ -244,6 +256,7 @@ def main():
     parser.add_argument('--mesh', type=Path, help='external static KN5 car model')
     parser.add_argument('--textures', type=Path, help='local texture overrides')
     parser.add_argument('--vehicle-config', type=Path, help='optional local vehicle parameter JSON')
+    parser.add_argument('--conditions', type=Path, help='optional measured session conditions JSON')
     parser.add_argument('--no-car-script', action='store_true', help='use the standard drivetrain with this car')
     parser.add_argument('--headless', action='store_true')
     parser.add_argument('--list-devices', action='store_true')

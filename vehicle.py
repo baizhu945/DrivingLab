@@ -12,7 +12,7 @@ from pathlib import Path
 from collections.abc import Mapping
 from typing import Any
 
-from tyre_model import AxleTyre, longitudinal_contact, sample, wheel_angles
+from tyre_model import AxleTyre, sample, wheel_angles
 
 GRAVITY = 9.80665
 AIR_DENSITY = 1.225
@@ -46,13 +46,16 @@ class VerticalFin:
             raise ValueError("Invalid fin position or coefficient table")
         return cls(*position, curve)
 
-    def forces(self, u, v, yaw_rate):
+    def forces(self, u, v, yaw_rate, density=AIR_DENSITY):
         # Local flow at the fin includes the motion produced by body rotation.
         u -= yaw_rate*self.left_m
         v += yaw_rate*self.forward_m
         speed = math.hypot(u, v)
         lift_area, drag_area = sample(self.curve, math.degrees(math.atan2(v, u)))
-        scale = .5*AIR_DENSITY*speed
+        # Forward-facing foil lookup tables stop generating lift in reversed flow.
+        if u <= 0:
+            lift_area = 0.
+        scale = .5*density*speed
         return -scale*(u*drag_area + v*lift_area), scale*(u*lift_area - v*drag_area)
 
 
@@ -118,6 +121,35 @@ class Parameters:
     rear_tyre_pressure_loss_per_psi: float = 0.
     front_tyre_speed_sensitivity_s_per_m: float = 0.
     rear_tyre_speed_sensitivity_s_per_m: float = 0.
+    front_tyre_tread_area_m2: float = 0.
+    rear_tyre_tread_area_m2: float = 0.
+    front_tyre_friction_heat: float = 0.
+    rear_tyre_friction_heat: float = 0.
+    front_tyre_core_rolling_heat: float = 0.
+    rear_tyre_core_rolling_heat: float = 0.
+    front_tyre_surface_rolling_heat: float = 0.
+    rear_tyre_surface_rolling_heat: float = 0.
+    front_tyre_cool_factor: float = 1.
+    rear_tyre_cool_factor: float = 1.
+    front_rolling_speed_factor: float = 0.
+    rear_rolling_speed_factor: float = 0.
+    front_tyre_aligning_scale: float = 0.
+    rear_tyre_aligning_scale: float = 0.
+    front_static_camber_deg: float = 0.
+    rear_static_camber_deg: float = 0.
+    front_tyre_rate_n_per_m: float = 0.
+    rear_tyre_rate_n_per_m: float = 0.
+    front_tyre_pressure_spring_gain: float = 0.
+    rear_tyre_pressure_spring_gain: float = 0.
+    front_tyre_camber_gain: float = 0.
+    rear_tyre_camber_gain: float = 0.
+    front_tyre_radius_growth_m_per_rad_s: float = 0.
+    rear_tyre_radius_growth_m_per_rad_s: float = 0.
+    front_tyre_cx_mult: float = 1.
+    rear_tyre_cx_mult: float = 1.
+    front_tyre_brake_dx_mod: float = 0.
+    rear_tyre_brake_dx_mod: float = 0.
+    steering_camber_curve: tuple = ()
     steering_curve: tuple = ()
     aero_speed_curve: tuple = ()
     aero_fins: tuple = ()
@@ -168,14 +200,14 @@ class Parameters:
             if key == "aero_fins":
                 continue  # Each fin's geometry and coefficient table were checked on input.
             if isinstance(value, tuple):
-                columns = {"steering_curve": 3, "aero_speed_curve": 4}.get(key, 2)
+                columns = {"steering_curve": 3, "steering_camber_curve": 3, "aero_speed_curve": 4}.get(key, 2)
                 if any(len(row) != columns or not all(map(math.isfinite, row)) for row in value):
                     raise ValueError(f"Invalid table row in {key}")
                 if any(a[0] >= b[0] for a, b in zip(value, value[1:])):
                     raise ValueError(f"Unordered table: {key}")
                 if "tyre" in key and any(row[1] < 0 for row in value):
                     raise ValueError(f"Negative tyre grip in {key}")
-                if key == "steering_curve" and any(abs(v) >= math.pi/2 for row in value for v in row[1:]):
+                if key in ("steering_curve", "steering_camber_curve") and any(abs(v) >= math.pi/2 for row in value for v in row[1:]):
                     raise ValueError("Steered wheels must stay inside 90 degrees")
                 if key == "aero_speed_curve" and any(row[0] < 0 or row[1] < 0 for row in value):
                     raise ValueError("Aero speed and drag area must be nonnegative")
@@ -201,10 +233,14 @@ class Parameters:
         if self.front_roll_fraction != -1 and not 0 <= self.front_roll_fraction <= 1:
             raise ValueError("Expected front roll fraction in [0, 1], or -1 for static distribution")
         for axle in ("front", "rear"):
-            for key in ("track_m", "wheel_radius_m", "tyre_load_exp_x", "tyre_load_exp_y"):
+            if abs(getattr(self, f"{axle}_static_camber_deg")) >= 90 or getattr(self, f"{axle}_tyre_brake_dx_mod") <= -1:
+                raise ValueError("Invalid static camber or braking grip")
+            for key in ("tyre_cx_mult", "track_m", "wheel_radius_m", "tyre_load_exp_x", "tyre_load_exp_y"):
                 if getattr(self, f"{axle}_{key}") <= 0:
                     raise ValueError(f"{axle}_{key} must be positive")
-            for key in ("wheel_inertia_kgm2", "tyre_reference_load_n", "tyre_mu_x", "tyre_mu_y",
+            for key in ("tyre_aligning_scale", "tyre_tread_area_m2", "tyre_friction_heat", "tyre_core_rolling_heat",
+                        "tyre_surface_rolling_heat", "tyre_cool_factor", "rolling_speed_factor", "wheel_inertia_kgm2", "tyre_reference_load_n", "tyre_mu_x", "tyre_mu_y",
+                        "tyre_rate_n_per_m", "tyre_pressure_spring_gain", "tyre_radius_growth_m_per_rad_s",
                         "tyre_peak_angle_deg", "tyre_relaxation_m", "tyre_cold_pressure_psi",
                         "tyre_ideal_pressure_psi", "tyre_pressure_loss_per_psi", "tyre_speed_sensitivity_s_per_m"):
                 if getattr(self, f"{axle}_{key}") < 0:
@@ -241,6 +277,8 @@ class Vehicle:
         self.tyres = tuple(AxleTyre.from_parameters(p, axle, .5*p.mass_kg*GRAVITY*share)
                            for axle, share in (("front", p.front_weight_fraction),
                                                ("rear", 1-p.front_weight_fraction)))
+        self.air_density = AIR_DENSITY
+        self.wind_world_mps = (0., 0.)
         self.track_grip = 1.0
         self.ambient_temperature_c = 20.0
         self.road_temperature_c = 25.0
@@ -253,7 +291,7 @@ class Vehicle:
             "limitations": [
                 "Axle load transfer is quasi-static. Body heave and individual suspension travel are not modeled.",
                 "Contact-patch forces use an approximate combined-slip law. Unspecified wheel inertia uses ideal rolling.",
-                "A lumped temperature state per tyre approximates surface heating and cooling.",
+                "Effective tread and carcass temperatures approximate heating. Lateral temperature bands and wear are not modeled.",
             ],
         }
         self.reset(0.0, 0.0, 0.0)
@@ -261,9 +299,11 @@ class Vehicle:
     def reset(self, x: float = 0.0, z: float = 0.0,
               heading: float = 0.0) -> dict[str, Any]:
         values = (x, z, heading, self.track_grip, self.ambient_temperature_c,
-                  self.road_temperature_c, self.blankets_temperature_c)
+                  self.road_temperature_c, self.blankets_temperature_c, self.air_density, *self.wind_world_mps)
         if not all(math.isfinite(float(v)) for v in values):
             raise ValueError("Pose, grip and environment must be finite")
+        if self.air_density <= 0 or len(self.wind_world_mps) != 2:
+            raise ValueError("Expected positive air density and a horizontal world wind vector")
         if self.track_grip < 0:
             raise ValueError("track_grip must be non-negative")
         if min(self.ambient_temperature_c, self.road_temperature_c,
@@ -276,8 +316,12 @@ class Vehicle:
         self.road_gradient = (0., 0.)
         self.temperature_c = float(self.blankets_temperature_c)
         self.tyre_temperatures_c = [self.temperature_c] * 4
+        self.tyre_surface_temperatures_c = [self.temperature_c] * 4
         self.wheel_pressure_psi = [tyre.pressure(self.temperature_c,self.ambient_temperature_c)
                                    for tyre in self.tyres for _ in range(2)]
+        self.wheel_camber_rad = self.camber_angles(0.)
+        self.wheel_aligning_torque_nm = [0.] * 4
+        self.wheel_normalized_slip = [0.] * 4
         self.wheel_steer_rad = (0.,) * 4
         self.wheel_slip_angle_rad = [0.] * 4
         self.wheel_slip_ratio = [0.] * 4
@@ -289,6 +333,9 @@ class Vehicle:
         front = 0.5 * self.parameters.mass_kg * GRAVITY * self.parameters.front_weight_fraction
         rear = 0.5 * self.parameters.mass_kg * GRAVITY - front
         self.wheel_load_n = (front, front, rear, rear)
+        self.wheel_loaded_radius_m = [self.tyres[i//2].loaded_radius(r, self.wheel_load_n[i],
+                                      self.wheel_pressure_psi[i]) for i, r in enumerate(self.radii)]
+        self.wheel_rolling_radius_m = list(self.radii)
         self._controls = dict(steer_deg=0.0, throttle=0.0, brake=0.0,
                               gear=1, enabled=True)
         self.model_info["track_grip"] = self.track_grip
@@ -301,6 +348,12 @@ class Vehicle:
     def close(self) -> None:
         """The independent model owns no external resources."""
 
+    def camber_angles(self, steer):
+        p = self.parameters
+        front = (sample(p.steering_camber_curve, steer) if p.steering_camber_curve else
+                 (math.radians(p.front_static_camber_deg),) * 2)
+        return (*front, math.radians(p.rear_static_camber_deg), math.radians(p.rear_static_camber_deg))
+
     def road_wheel_angles(self, steer_deg):
         return wheel_angles(self.parameters, clamp(steer_deg, -self.steer_lock, self.steer_lock),
                             self.tracks[0])
@@ -308,22 +361,27 @@ class Vehicle:
     def _integrate(self, h, steer_basis, drive_forces, brake, radii, tracks):
         p = self.parameters
         speed = math.hypot(self.u, self.v)
-        aero = (sample(p.aero_speed_curve, 3.6 * speed) if p.aero_speed_curve else
+        wind_x, wind_z = self.wind_world_mps
+        sn, cs = math.sin(self.heading), math.cos(self.heading)
+        air_u = self.u - wind_x*sn - wind_z*cs
+        air_v = self.v - wind_x*cs + wind_z*sn
+        air_speed = math.hypot(air_u, air_v)
+        aero = (sample(p.aero_speed_curve, 3.6 * air_speed) if p.aero_speed_curve else
                 (p.drag_area_m2, p.front_lift_area_m2, p.rear_lift_area_m2))
         drag_area, lift_front, lift_rear = aero
-        q = .5 * AIR_DENSITY * speed**2
+        q = .5 * self.air_density * air_u**2
         grade, crossfall = self.road_gradient
         weight = p.mass_kg * GRAVITY / math.sqrt(1 + grade**2 + crossfall**2)
-        drag = .5 * AIR_DENSITY * drag_area * speed
-        net_fx = -drag*self.u - weight*grade
-        net_fy = -drag*self.v - weight*crossfall
+        drag = .5 * self.air_density * drag_area * air_speed
+        net_fx = -drag*air_u - weight*grade
+        net_fy = -drag*air_v - weight*crossfall
         moment_z = 0.
         # Only forces with a lever arm about the CG transfer load. Gravity and
         # drag applied at the CG can accelerate the car without pitching it.
         pitch_transfer = p.cg_height_m * sum(self.wheel_longitudinal_force_n)
         roll_transfer = p.cg_height_m * sum(self.wheel_lateral_force_n)
         for fin in p.aero_fins:
-            fx, fy = fin.forces(self.u, self.v, self.yaw_rate)
+            fx, fy = fin.forces(air_u, air_v, self.yaw_rate, self.air_density)
             net_fx += fx
             net_fy += fy
             moment_z += fin.forward_m*fy - fin.left_m*fx
@@ -361,21 +419,31 @@ class Vehicle:
                 gain = -math.expm1(-max(1., abs(roll))*h / tyre.relaxation)
                 slip = self.wheel_slip_angle_rad[i] + gain * (slip - self.wheel_slip_angle_rad[i])
             self.wheel_slip_angle_rad[i] = slip
-            fy = tyre.side_force(slip, cap_y)
+            # Camber thrust acts immediately, separately from the relaxed slip angle.
+            camber = self.wheel_camber_rad[i] * (1 if i % 2 == 0 else -1)
+            tangent = math.tan(slip) + tyre.camber_gain * math.sin(camber) * min(1., abs(roll))
             bias = p.brake_front_fraction if axle == 0 else 1-p.brake_front_fraction
-            resistance = .5 * p.brake_force_n * brake * bias + load * p.rolling_resistance_coefficient
             old_spin = self.wheel_angular_speed_rad_s[i]
-            fx, spin = longitudinal_contact(old_spin, roll, radius, tyre.inertia, drive, resistance, cap_x, h)
-            if cap_x and cap_y:
-                usage = math.hypot(fx/cap_x, fy/cap_y)
-                if usage > 1:
-                    fy /= usage
-                    # Re-solve the brake/rotation constraint on the combined envelope.
-                    fx, spin = longitudinal_contact(old_spin, roll, radius, tyre.inertia, drive, resistance,
-                                                    abs(fx)/usage, h)
+            # The free rolling radius can grow with wheel speed. The loaded radius
+            # is a separate contact-height measurement; it is not the rolling lever.
+            free_radius = radius + tyre.radius_growth * abs(old_spin)
+            self.wheel_rolling_radius_m[i] = free_radius
+            self.wheel_loaded_radius_m[i] = tyre.loaded_radius(radius, load, pressure)
+            drive *= radius / free_radius
+            rolling_loss = load * (p.rolling_resistance_coefficient + tyre.rolling_speed_factor * roll**2)
+            resistance = (.5 * p.brake_force_n * brake * bias * radius/free_radius
+                          + rolling_loss)
+            fx, fy, spin = tyre.contact(old_spin, roll, free_radius, drive, resistance, cap_x, cap_y, tangent, h)
+            radius = free_radius
             self.wheel_angular_speed_rad_s[i] = spin
             self.wheel_rotation_rad[i] += .5 * (old_spin + spin) * h
             self.wheel_slip_ratio[i] = (spin*radius-roll)/max(abs(roll), 1.)
+            self.wheel_normalized_slip[i] = (math.hypot(self.wheel_slip_ratio[i]*tyre.cx_mult,
+                                                        tangent)*tyre.inverse_peak if tyre.inverse_peak else 0.)
+            aligning = tyre.aligning_torque(fy, roll, self.radii[i], self.wheel_loaded_radius_m[i],
+                                             self.wheel_normalized_slip[i])
+            self.wheel_aligning_torque_nm[i] = aligning
+            moment_z += aligning
             body_x, body_y = ca*fx - sa*fy, sa*fx + ca*fy
             contact_x.append(body_x)
             contact_y.append(body_y)
@@ -384,9 +452,17 @@ class Vehicle:
             moment_z += x*body_y - y*body_x
             temp = self.tyre_temperatures_c[i]
             heat = abs(fx * (spin*radius-roll)) + abs(fy*side)
-            self.tyre_temperatures_c[i] += h * (p.heat_loss_fraction*heat/p.tyre_heat_capacity_j_per_k
-                - p.cooling_rate_per_s*(temp-self.ambient_temperature_c)
-                - p.road_heat_transfer_per_s*(temp-self.road_temperature_c))
+            if tyre.area:
+                surface = self.tyre_surface_temperatures_c[i]
+                surface, core = tyre.temperatures(surface, temp, self.ambient_temperature_c,
+                                                  self.road_temperature_c, speed, heat,
+                                                  abs(roll)*rolling_loss, load > 0, h)
+                self.tyre_surface_temperatures_c[i], self.tyre_temperatures_c[i] = surface, core
+            else:
+                self.tyre_temperatures_c[i] += h * (p.heat_loss_fraction*heat/p.tyre_heat_capacity_j_per_k
+                    - p.cooling_rate_per_s*(temp-self.ambient_temperature_c)
+                    - p.road_heat_transfer_per_s*(temp-self.road_temperature_c))
+                self.tyre_surface_temperatures_c[i] = self.tyre_temperatures_c[i]
         self.wheel_longitudinal_force_n = tuple(contact_x)
         self.wheel_lateral_force_n = tuple(contact_y)
         self.front_lateral_force_n, self.rear_lateral_force_n = sum(contact_y[:2]), sum(contact_y[2:])
@@ -435,6 +511,7 @@ class Vehicle:
             drive_forces = (0.,)*4
         self._controls = dict(steer_deg=steer, throttle=gas, brake=stop,
                               gear=int(gear), enabled=bool(enabled))
+        self.wheel_camber_rad = self.camber_angles(steer)
         self.wheel_steer_rad = wheel_angles(self.parameters, steer, tracks[0])
         steer_basis = tuple((math.sin(angle), math.cos(angle)) for angle in self.wheel_steer_rad)
         substeps = max(1, math.ceil(self.dt / .002))
@@ -468,16 +545,23 @@ class Vehicle:
             "wheel_longitudinal_force_n": self.wheel_longitudinal_force_n,
             "wheel_lateral_force_n": self.wheel_lateral_force_n,
             "wheel_load_n": self.wheel_load_n,
-            "wheel_steer_rad": self.wheel_steer_rad,
+            "wheel_steer_rad": self.wheel_steer_rad, "wheel_camber_rad": self.wheel_camber_rad,
+            "wheel_loaded_radius_m": tuple(self.wheel_loaded_radius_m),
+            "wheel_rolling_radius_m": tuple(self.wheel_rolling_radius_m), "wheel_radius_m": self.radii,
+            "wheel_static_pressure_psi": tuple(tyre.cold_pressure for tyre in self.tyres for _ in range(2)),
+            "wheel_normalized_slip": tuple(self.wheel_normalized_slip),
+            "wheel_aligning_torque_nm": tuple(self.wheel_aligning_torque_nm),
             "wheel_slip_angle_rad": tuple(self.wheel_slip_angle_rad),
             "wheel_slip_ratio": tuple(self.wheel_slip_ratio),
             "wheel_angular_speed_rad_s": tuple(self.wheel_angular_speed_rad_s),
             "wheel_rotation_rad": tuple(self.wheel_rotation_rad),
             "wheel_temperature_c": tuple(self.tyre_temperatures_c),
+            "wheel_surface_temperature_c": tuple(self.tyre_surface_temperatures_c),
             "wheel_pressure_psi": tuple(self.wheel_pressure_psi),
             "tyre_temperature_c": self.temperature_c,
             "ambient_temperature_c": self.ambient_temperature_c,
             "road_temperature_c": self.road_temperature_c,
+            "air_density_kg_m3": self.air_density, "wind_world_mps": self.wind_world_mps,
             "track_grip": self.track_grip,
             "surface_grip": self.surface_grip, "road_gradient": self.road_gradient,
             "telemetry": {},

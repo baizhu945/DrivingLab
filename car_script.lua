@@ -2,7 +2,8 @@
 local sources, configs = ...
 local function vec(x, y, z) return {x=x or 0, y=y or 0, z=z or 0} end
 local wheels, car, physics = {}, {index=0, ballast=0, isAIControlled=false}, {}
-for i=0,3 do wheels[i] = {} end
+car.wheels = {}
+for i=0,3 do wheels[i], car.wheels[i] = {}, {} end
 physics.wheels, physics.controllerInputs = wheels, {}
 local time, message, events, motors, motor_called, disconnected = 0, nil, {}, {}, false, false
 local function finite(x) return type(x) == 'number' and x == x and math.abs(x) < math.huge end
@@ -104,10 +105,18 @@ end
 
 local function update(frame, initializing)
   time=frame.time
-  for k,v in pairs(frame.car) do car[k]=v end
+  for k,v in pairs(frame.car) do
+    if k~='wheels' then car[k]=v end
+  end
+  for i=0,3 do
+    for k,v in pairs(frame.car.wheels[i]) do car.wheels[i][k]=v end
+  end
   for k,v in pairs(frame.physics) do physics[k]=v end
-  for i=0,3 do for k,v in pairs(frame.wheels[i]) do wheels[i][k]=v end end
-  car.wheels = wheels
+  for i=0,3 do
+    for k,v in pairs(frame.wheels[i]) do wheels[i][k]=v end
+    car.wheels[i].look, car.wheels[i].side = wheels[i].look, wheels[i].side
+    car.wheels[i].contactPoint, car.wheels[i].contactNormal = wheels[i].contactPoint, wheels[i].contactNormal
+  end
   motors, motor_called, disconnected, events = {[0]=0,0,0,0}, false, false, {}
   if initializing then
     env.require('script')
@@ -116,7 +125,15 @@ local function update(frame, initializing)
     env.script.update(physics.dt)
   end
   if message and message.expires <= time then message=nil end
-  return {message=message, torques=motors, electric=motor_called,
+  local channels = {}
+  if type(physics.controllerInputs)=='table' then
+    -- The public controller array has exactly 256 zero-based numeric slots.
+    for i=0,255 do
+      local value=rawget(physics.controllerInputs,i)
+      if finite(value) then channels[i]=value end
+    end
+  end
+  return {message=message, torques=motors, electric=motor_called, controllerInputs=channels,
           disconnected=disconnected, events=events}
 end
 return function(frame,initializing)

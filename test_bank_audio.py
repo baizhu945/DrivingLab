@@ -8,7 +8,7 @@ import uuid
 
 import numpy as np
 
-from bank_audio import Automation, BankSample, _sample_headers, load_bank
+from bank_audio import Automation, BankSample, _sample_headers, load_bank, load_common_bank
 
 
 def chunk(tag, data):
@@ -19,7 +19,7 @@ def listing(tag, *records):
     return chunk(b'LIST', tag + b''.join(records))
 
 
-def synthetic_bank(folder):
+def synthetic_bank(folder, bus_faders=None, pitch_root=None):
     event, instrument, sample, parameter = [uuid.UUID(int=i).bytes_le for i in (1,2,3,4)]
     # Single PCM sample with a nonzero FSB5 data offset and an authored sub-loop.
     pcm = np.array([[0,1024],[2048,3072],[4096,5120],[6144,7168]],dtype='<i2')
@@ -31,14 +31,26 @@ def synthetic_bank(folder):
            + header + names + audio)
     event_list = listing(b'EVTS',listing(b'EVNT',chunk(b'EVTB',event)))
     waves = listing(b'WAVS',chunk(b'WAV ',sample + bytes(14)))
+    route = b''
+    bus_records = b''
+    if bus_faders:
+        group, master = (uuid.UUID(int=i).bytes_le for i in (92, 93))
+        route = group
+        def mixer_bus(record, guid, output, faders):
+            return listing(record, chunk(b'GBSB' if record == b'GBUS' else b'MBSB', guid + output),
+                           chunk(b'BUS ', struct.pack('<HffII', 8, *faders, 0x7fffffff, 2)))
+        bus_records = (listing(b'GBSS', mixer_bus(b'GBUS', group, master, bus_faders[0])) +
+                       listing(b'MBSS', mixer_bus(b'MBUS', master, bytes(16), bus_faders[1])))
+    if pitch_root is not None:
+        route = bytes(25) + parameter + struct.pack('<f', pitch_root) + route
     ins = listing(b'WAIS',listing(b'WAIT',chunk(b'WAIB',instrument+sample),
-                                  chunk(b'INST',bytes(16)+struct.pack('<ffi',-6.,12.,-1))))
+                                  chunk(b'INST',bytes(16)+struct.pack('<ffi',-6.,12.,-1) + route)))
     lane = listing(b'PMLS',listing(b'PMLO',chunk(b'PMLB',parameter+parameter+event+
                    struct.pack('<HH',3,24)+instrument+struct.pack('<ff',100.,400.))))
     params = listing(b'PRMS',listing(b'PARM',chunk(b'PRMB', parameter+bytes(5)+struct.pack('<H',4)+b'rpms')))
     fmt = chunk(b'FMT ',struct.pack('<II',0x50,0x46))
     def proj(offset):
-        return listing(b'PROJ',chunk(b'BNKI',bytes(32)),event_list,waves,ins,lane,params,
+        return listing(b'PROJ',chunk(b'BNKI',bytes(32)),event_list,waves,ins,lane,params,bus_records,
                        chunk(b'SNDH',struct.pack('<3I',0x80003,offset,len(fsb))))
     offset = 12 + len(fmt) + len(proj(0)) + 8
     folder.mkdir()
@@ -102,3 +114,35 @@ class BankTests(unittest.TestCase):
         gain, ratio = layer.levels({'rpm':500,'gas':1})
         self.assertEqual((gain,ratio),(.5,2.))
         self.assertTrue(layer.has_pitch_automation)
+
+
+    def test_instrument_group_and_master_faders_compose(self):
+        with TemporaryDirectory() as tmp:
+            car = Path(tmp)/'vehicle'
+            car.mkdir()
+            synthetic_bank(car/'sfx', ((-8., 4.), (-13., -7.)))
+            layer, = load_bank(car).events['engine_int']
+            self.assertEqual(layer.gain_db, -27.)
+            self.assertEqual(layer.pitch_semitones, 9.)
+
+    def test_separate_shared_bank_in_user_library(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path, expected = synthetic_bank(root/'sfx')
+            path.rename(path.with_name('common.bank'))
+            guid = uuid.UUID(int=1)
+            (root/'sfx/GUIDs.txt').write_text(f'{{{guid}}} event:/collisions/track/hit\n')
+            shared = load_common_bank(root/'cars/vehicle', root)
+            layer, = shared.events['collisions/track/hit']
+            np.testing.assert_array_equal(shared.pcm(layer)[1], expected.astype(np.float32)/32768.)
+
+    def test_autopitch_uses_declared_root_separately_from_placement(self):
+        with TemporaryDirectory() as tmp:
+            car = Path(tmp)/'vehicle'
+            car.mkdir()
+            synthetic_bank(car/'sfx', pitch_root=125.)
+            layer, = load_bank(car).events['engine_int']
+            self.assertEqual(layer.ranges['rpms'], (100., 500.))
+            self.assertEqual(layer.autopitch, (('rpms', 125.),))
+            self.assertEqual(layer.levels({'rpms': 250.})[1], 4.)
+            self.assertEqual(layer.levels({'rpms': 125.})[1], 2.)

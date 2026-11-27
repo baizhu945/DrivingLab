@@ -80,7 +80,7 @@ def linkage_curve(controls, suspension):
     rod_sq = np.dot(tie - rack, tie - rack)
     forward = np.array((0.0, 0.0, 1.0))
 
-    def right_angle(handwheel):
+    def right_angles(handwheel):
         # Suspension hardpoint X points inboard. In the right wheel's frame
         # this is positive body-left. Mirror the same assembly for the left.
         delta = center - rack - [travel * handwheel / ratio, 0, 0]
@@ -106,21 +106,29 @@ def linkage_curve(controls, suspension):
             + np.cross(axis, forward) * math.sin(turn)
             + axis * axis[2] * (1 - math.cos(turn))
         )
-        return math.atan2(f[0], f[2])
+        # Rotate the outward-pointing right spindle about the same kingpin.
+        # Its vertical projection gives positive camber when the wheel top leans out.
+        camber = math.radians(scalar(suspension, "STATIC_CAMBER", 0.))
+        outward = np.array((-math.cos(camber), -math.sin(camber), 0.))
+        spindle = (outward * math.cos(turn) + np.cross(axis, outward) * math.sin(turn)
+                   + axis * np.dot(axis, outward) * (1 - math.cos(turn)))
+        return math.atan2(f[0], f[2]), -math.asin(float(np.clip(spindle[1], -1., 1.)))
 
     inputs = np.linspace(-lock, lock, 81)
-    right = [right_angle(angle) for angle in inputs]
-    if any(angle is None or abs(angle) >= math.radians(80) for angle in right):
+    angles = [right_angles(angle) for angle in inputs]
+    if any(pair is None or abs(pair[0]) >= math.radians(80) for pair in angles):
         return {}
+    right, camber = zip(*angles)
     curve = [(float(h), -right[-i - 1], right[i]) for i, h in enumerate(inputs)]
     curve[len(curve) // 2] = (0.0, 0.0, 0.0)
-    center_gain = (right_angle(0.1) - right_angle(-0.1)) / math.radians(0.2)
+    center_gain = (right_angles(0.1)[0] - right_angles(-0.1)[0]) / math.radians(0.2)
     if center_gain <= 0 or lock * center_gain >= 80:
         return {}
     return {
         "steering_lock_deg": lock,
         "steering_ratio": 1 / center_gain,
         "steering_curve": curve,
+        "steering_camber_curve": [(float(h), camber[-i - 1], camber[i]) for i, h in enumerate(inputs)],
     }
 
 
@@ -204,6 +212,11 @@ def axle_data(model, data, tyres, suspension):
             "tyre_ideal_pressure_psi": scalar(tyre, "PRESSURE_IDEAL"),
             "tyre_pressure_loss_per_psi": scalar(tyre, "PRESSURE_D_GAIN"),
             "tyre_speed_sensitivity_s_per_m": scalar(tyre, "SPEED_SENSITIVITY"),
+            "tyre_rate_n_per_m": scalar(tyre, "RATE"),
+            "tyre_pressure_spring_gain": scalar(tyre, "PRESSURE_SPRING_GAIN"),
+            "tyre_cx_mult": scalar(tyre, "CX_MULT"),
+            "tyre_aligning_scale": scalar(tyre, "SAT_MULT"),
+            "tyre_radius_growth_m_per_rad_s": scalar(tyre, "RADIUS_ANGULAR_K", 0.) / 1000,
         }
         for field, val in values.items():
             if (
@@ -212,6 +225,26 @@ def axle_data(model, data, tyres, suspension):
                 and (field != "tyre_peak_angle_deg" or val < 80)
             ):
                 model[axle + "_" + field] = val
+        for field, section, key in (
+            ("static_camber_deg", wheel, "STATIC_CAMBER"),
+            ("tyre_camber_gain", tyre, "CAMBER_GAIN"),
+            ("tyre_brake_dx_mod", tyre, "BRAKE_DX_MOD"),
+        ):
+            value = scalar(section, key)
+            if value is not None and (field != "static_camber_deg" or abs(value) < 90) and (
+                    field != "tyre_brake_dx_mod" or value > -1):
+                model[axle + "_" + field] = value
+        width, radius = scalar(tyre, "WIDTH", 0.), values["wheel_radius_m"]
+        if width > 0 and radius and radius > 0 and "FRICTION_K" in thermal and "ROLLING_K" in thermal:
+            model[axle + "_tyre_tread_area_m2"] = 2 * math.pi * radius * width
+            for key, field in (("FRICTION_K", "friction_heat"), ("ROLLING_K", "core_rolling_heat"),
+                               ("SURFACE_ROLLING_K", "surface_rolling_heat"), ("COOL_FACTOR", "cool_factor")):
+                value = scalar(thermal, key)
+                if value is not None and value >= 0:
+                    model[axle + "_tyre_" + field] = value
+        rr_speed = scalar(tyre, "ROLLING_RESISTANCE_1")
+        if rr_speed is not None and rr_speed > 0:
+            model[axle + "_rolling_speed_factor"] = rr_speed / 1000.
         for axis in ("x", "y"):
             exp = scalar(tyre, "LS_EXP" + axis.upper())
             if exp is not None and 0 < exp <= 2:

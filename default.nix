@@ -14,7 +14,7 @@ let
     "native_ui.py" "native_view.py" "native_controls.py" "ac_bindings.py"
     "content_library.py" "launcher.py" "launcher_preview.py" "bindings_ui.py"
     "app_library.py" "app_runtime.py" "app_host.lua" "app_overlay.py" "session_apps.py"
-    "session_pages.py" "lap_timing.py" "track_rules.py" "track_host.lua"
+    "instrument_panel.py" "driver_rig.py" "scene_lighting.py" "session_conditions.py" "session_pages.py" "lap_timing.py" "track_rules.py" "track_host.lua"
     "garage_setup.py" "car_script.py" "car_script.lua"
     "driving_audio.py" "bank_audio.py" "car_mixer.py" "car_media.py" "media_host.lua"
   ];

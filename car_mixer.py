@@ -119,8 +119,9 @@ def instrument_levels(sample, params):
 
 
 class CarMixer:
-    def __init__(self, bank, report=None):
-        self.bank = bank
+    def __init__(self, bank, report=None, shared=None, levels=None):
+        self.levels = dict(ENGINE=1., TYRES=.5, WIND=.4, SURFACES=.9) | (levels or {})
+        self.sources = {role: source for source in (shared, bank) if source for role in source.events}
         self.report = report
         self.cache = OrderedDict()
         self.cache_bytes = 0
@@ -160,8 +161,9 @@ class CarMixer:
         self.cache_bytes += pcm.nbytes
         return rate, pcm
 
-    def _bank_audio(self, sample):
-        return self._audio(("sample",sample.index), lambda: self.bank.pcm(sample))
+    def _bank_audio(self, role, sample):
+        bank = self.sources[role]
+        return self._audio(("sample", bank, sample.index), lambda: bank.pcm(sample))
 
     def _retire(self, key):
         voice = self.voices.pop(key, None)
@@ -190,11 +192,11 @@ class CarMixer:
 
     def _role(self, base, inside, fallback=True):
         preferred = base if inside and base=="transmission" else base+("_int" if inside else "_ext")
-        if self.bank.events.get(preferred):
+        if preferred in self.sources:
             return preferred
         if fallback:
             for key in (base, base+"_int", base+"_ext"):
-                if self.bank.events.get(key):
+                if key in self.sources:
                     return key
         return None
 
@@ -210,36 +212,44 @@ class CarMixer:
             # Wheel RPM drives the transmission; it is not the RPM of a
             # mechanical engine disconnected by the car's physics script.
             engine = None
-        skid = self._role("skid", inside)
-        roles = ((engine, .6 if rpm>1 else 0.),
-                 (drive, .55*shaft_moving), ("wheel", .12*moving),
-                 ("wind", .22*min(1., (speed/100)**1.5)),
-                 (skid, .42*min(1., abs(params.get("skid",0.)))*max(moving, shaft_moving)))
+        # The AC audio SDK assigns skid_int to all attached driving cameras,
+        # including chase and nose. skid_ext is the trackside camera event.
+        skid = self._role("skid", True)
+        motor = self.levels["ENGINE"]
+        tyres = self.levels["TYRES"]
+        squeal = min(1., max(0., params.get("skid", 0.)))
+        car_roles = ((engine, motor*.6 if rpm>1 else 0.),
+                     (drive, motor*.55*shaft_moving), ("wheel", tyres*.12*moving),
+                     ("wind", self.levels["WIND"]*.22*min(1., (speed/100)**1.5)))
+
+        roles = [(role, role, volume, 1., params) for role, volume in car_roles]
+        roles.append((skid, skid, tyres*.42*squeal*max(moving, shaft_moving), 1.,
+                      dict(params, decay=1.-squeal)))
+        # Each tyre can run over a different surface. Group equal materials so that
+        # one continuous loop grows with the number of wheels in contact.
+        for (name, pitch), coverage in params.get("surfaces", {}).items():
+            role = "surfaces/" + name
+            roles.append(((role, pitch), role, self.levels["SURFACES"]*moving*coverage, pitch, dict(params, decay=0.)))
+        if params.get("scraping"):
+            role = "collisions/track/scrape"
+            roles.append((role, role, moving, 1., dict(params, decay=0.)))
         active = set()
-        for role, volume in roles:
-            if not role or volume < 1e-5:
+        for emitter, role, volume, tuning, inputs in roles:
+            if role not in self.sources or volume < 1e-5:
                 continue
             current = []
-            for i,sample in enumerate(self.bank.events.get(role,())):
-                if parameter_match(sample, params):
-                    gain, pitch = instrument_levels(sample, params)
-                    if not getattr(sample, "has_pitch_automation", False) and role in (engine, drive):
-                        # With no pitch curve, interpolate about the middle of the
-                        # authored speed/RPM region. Never override a varying authored curve.
-                        lane = "rpms" if role == engine else "drivetrain_speed"
-                        bounds = sample.ranges.get(lane)
-                        if bounds and bounds[1] > bounds[0] >= 0:
-                            middle = (bounds[0]+bounds[1])/2
-                            pitch *= max(.5, min(2., params.get(lane, middle)/middle))
+            for i,sample in enumerate(self.sources[role].events[role]):
+                if parameter_match(sample, inputs):
+                    gain, pitch = instrument_levels(sample, inputs)
                     if gain > .0001:
-                        current.append(((role,i), sample, gain, pitch))
+                        current.append(((emitter,i), sample, gain, pitch*tuning))
             # Multiple instruments can occupy the same parameter lane. Preserve their
             # relative levels while allowing headroom at authored crossovers.
             norm = max(1., math.sqrt(sum(g*g for _,_,g,_ in current)))
             for key, sample, gain, pitch in current:
                 active.add(key)
                 if key not in self.voices and (key not in self.eligible or sample.loop):
-                    audio = self._bank_audio(sample)
+                    audio = self._bank_audio(role, sample)
                     if audio:
                         self.voices[key] = Voice(*audio, sample.loop, pitch=pitch,
                                                  loop_start=getattr(sample,"loop_start",0) or 0,
@@ -252,25 +262,30 @@ class CarMixer:
             self._retire(key)
         self.eligible = active
 
+    def _one_shot(self, role, params, volume):
+        if role not in self.sources:
+            return
+        eligible = [s for s in self.sources[role].events[role] if parameter_match(s, params)]
+        if eligible:
+            sample = eligible[self.serial % len(eligible)]
+            gain, pitch = instrument_levels(sample, params)
+            audio = self._bank_audio(role, sample)
+            if audio is not None:
+                self.serial += 1
+                self.voices["cue", self.serial] = Voice(*audio, False, pitch=pitch,
+                                                       target_pitch=pitch, target=volume*gain)
+
+    def impact(self, speed_kmh):
+        self._one_shot("collisions/track/hit", {"impact_speed": speed_kmh}, 1.)
+
     def render(self, frames, params, inside):
         out = np.zeros((frames,2), dtype=np.float32)
         if not frames:
             return out
-        if self.bank is not None:
-            self._layers(params, inside)
-            if self.shift_event is not None:
-                up, cabin = self.shift_event
-                shift_params = dict(params, state=float(up))
-                role = self._role("gear", cabin)
-                eligible = [s for s in self.bank.events.get(role, ()) if parameter_match(s,shift_params)]
-                if eligible:
-                    sample = eligible[self.serial % len(eligible)]
-                    gain,pitch = instrument_levels(sample,shift_params)
-                    audio = self._bank_audio(sample)
-                    if audio is not None:
-                        self.serial += 1
-                        self.voices["shift", self.serial] = Voice(*audio, False, pitch=pitch,
-                                                                  target_pitch=pitch,target=.5*gain)
+        self._layers(params, inside)
+        if self.shift_event is not None:
+            up, cabin = self.shift_event
+            self._one_shot(self._role("gear", cabin), dict(params, state=float(up)), .5)
         self.shift_event = None
         for key,voice in tuple(self.voices.items()):
             if not voice.add(out):

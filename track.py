@@ -121,7 +121,12 @@ def _load_scene(models, geometry=False, texture_dir=None, overrides=None, physic
                                               physics_meshes=physical)
         if any(model.position) or any(model.rotation):
             transform = model.transform()
-            parts = [(part[0] @ transform[:3, :3] + transform[3, :3], *part[1:]) for part in parts]
+            for i, part in enumerate(parts):
+                xyz = part[0] @ transform[:3, :3] + transform[3, :3]
+                if len(part) > 9:
+                    parts[i] = (xyz, *part[1:9], part[9] @ transform[:3, :3], *part[10:])
+                else:
+                    parts[i] = (xyz, *part[1:])
             transforms = {name: matrix @ transform for name, matrix in transforms.items()}
             if physical:
                 physical = [(name, xyz @ transform[:3, :3] + transform[3, :3], faces)
@@ -196,13 +201,20 @@ class Track:
         models = track_models(self.root)
         self.model_paths = tuple(m.path for m in models)
         self.model_path = self.model_paths[0]
-        materials = {}
+        materials, sounds = {}, {}
         for section, fields in sections(self.root / "data/surfaces.ini"):
             if section.startswith("SURFACE_") and fields.get("KEY") and "FRICTION" in fields:
                 grip = float(fields["FRICTION"])
                 if not math.isfinite(grip) or grip < 0:
                     raise ValueError(f"Invalid friction for {section}")
-                materials[fields["KEY"].strip().upper()] = grip
+                key = fields["KEY"].strip().upper()
+                materials[key] = grip
+                name = PureWindowsPath(fields.get("WAV", "")).stem.casefold()
+                try:
+                    pitch = float(fields.get("WAV_PITCH", 1))
+                except ValueError:
+                    pitch = 1.
+                sounds[key] = (name, pitch if math.isfinite(pitch) and pitch > 0 else 1.)
         # Numbered physical barriers can exist without any matching surfaces.ini entry.
         physical = []
         self.render_mesh, nodes, self.mesh_info = _load_scene(
@@ -210,7 +222,7 @@ class Track:
         if physical:
             self.obstacles = TrackObstacles(physical)
             if materials:
-                self.surface = RoadSurface(physical, materials)
+                self.surface = RoadSurface(physical, materials, sounds)
         with (self.root / "ai/fast_lane.ai").open("rb") as f:
             version, n, _, _ = struct.unpack("<4i", read_ai_bytes(f, 16))
             if version != 7 or not 3 <= n <= 100000:
@@ -269,7 +281,7 @@ class Track:
         self.right = list(map(tuple, self._line - normal * widths[:, 1:2]))
         self._elevation = line[:, 1].copy()
 
-    def road_at(self, x, z):
+    def road_at(self, x, z, with_sound=False):
         j = self.segment
         if j is None:
             j = int(np.argmin((self._line[:, 0]-x)**2 + (self._line[:, 1]-z)**2))
@@ -278,10 +290,11 @@ class Track:
         slope = (self._elevation[(j+1) % len(self._line)] - self._elevation[j]) / self._length[j]
         height = self._elevation[j] + min(self._length[j], max(0.,distance))*slope
         if self.surface is not None:
-            contact = self.surface.sample(x, z, height)
+            contact = self.surface.sample(x, z, height, with_sound=with_sound)
             if contact is not None:
                 return contact
-        return float(height), 1., float(slope*unit[0]), float(slope*unit[1])
+        contact = (float(height), 1., float(slope*unit[0]), float(slope*unit[1]))
+        return (*contact, ("", 1.)) if with_sound else contact
 
     def height_at(self, x, z):
         key = (x, z, self.segment)
@@ -290,22 +303,26 @@ class Track:
             self._height_value = self.road_at(x,z)[0]
         return self._height_value
 
-    def wheel_contacts(self, state, params):
+    def wheel_contacts(self, state, params, with_sound=False):
         sn, cs = math.sin(state.heading), math.cos(state.heading)
-        grips, heights, normals, dx, dz = [], [], [], 0., 0.
+        grips, heights, normals, sounds, dx, dz = [], [], [], [], 0., 0.
         for track, forward in ((params.front_track_m, params.wheelbase_m*(1-params.front_weight_fraction)),
                                (params.rear_track_m, -params.wheelbase_m*params.front_weight_fraction)):
             for chassis_left in (track/2, -track/2):
                 left = chassis_left - params.cg_offset_left_m
-                height, grip, sx, sz = self.road_at(state.x + sn*forward + cs*left,
-                                                     state.z + cs*forward - sn*left)
+                contact = self.road_at(state.x + sn*forward + cs*left,
+                                       state.z + cs*forward - sn*left, with_sound=with_sound)
+                height, grip, sx, sz = contact[:4]
+                if with_sound:
+                    sounds.append(contact[4])
                 grips.append(grip)
                 heights.append(height)
                 norm = math.sqrt(1 + sx*sx + sz*sz)
                 normals.append((-sx/norm, 1/norm, -sz/norm))
                 dx += sx/4
                 dz += sz/4
-        return tuple(grips), (dx*sn + dz*cs, dx*cs - dz*sn), tuple(heights), tuple(normals)
+        result = (tuple(grips), (dx*sn + dz*cs, dx*cs - dz*sn), tuple(heights), tuple(normals))
+        return (*result, tuple(sounds)) if with_sound else result
 
     def progress(self, x, z):
         n = len(self._line)

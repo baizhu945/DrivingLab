@@ -35,3 +35,14 @@ class RoadSurfaceTest(unittest.TestCase):
         np.testing.assert_allclose(gradient,[0,.05])
         self.assertGreater(heights[0],heights[1])
         np.testing.assert_allclose(np.linalg.norm(normals,axis=1),np.ones(4))
+
+    def test_split_audio_uses_highest_contact_and_retains_pitch(self):
+        track = Track()
+        track.surface = RoadSurface([slab('1PAVE_a', -5, 5, 0), slab('2PAINT_a', 0, 3, .03)],
+                                    {'PAVE': 1., 'PAINT': 1.}, {'PAINT': ('kerb', 1.3)})
+        state = SimpleNamespace(x=0., z=0., heading=0.)
+        *_, sounds = track.wheel_contacts(state, Parameters(), with_sound=True)
+        self.assertEqual(sounds, (('kerb', 1.3), ('', 1.))*2)
+        state.x = 40.
+        *_, sounds = track.wheel_contacts(state, Parameters(), with_sound=True)
+        self.assertEqual(sounds, (('', 1.),)*4)

@@ -34,6 +34,29 @@ class ContactTests(unittest.TestCase):
         self.assertAlmostEqual(fx, 2000 * 1.4 * .7 * .5)
         self.assertGreater(fy, 0.)
 
+    def test_loaded_patch_aligns_and_sliding_loses_pneumatic_trail(self):
+        tyre = Vehicle({"front_tyre_aligning_scale": .8}).tyres[0]
+        mz = tyre.aligning_torque(500., 10., .3, .29, 0.)
+        self.assertLess(mz, 0.)
+        self.assertEqual(tyre.aligning_torque(500., -10., .3, .29, 0.), -mz)
+        self.assertEqual(tyre.aligning_torque(500., 10., .3, .3, 0.), 0.)
+        self.assertLess(abs(tyre.aligning_torque(500., 10., .3, .29, 2.)), abs(mz)/4.)
+
+    def test_two_layer_tyre_heating_and_cooling(self):
+        tyre = Vehicle({"front_tyre_tread_area_m2": .25, "front_tyre_friction_heat": .2,
+                        "front_tyre_core_rolling_heat": .4, "front_tyre_surface_rolling_heat": .8}).tyres[0]
+        surface, core = tyre.temperatures(20.,20.,20.,20.,10.,1000.,100.,True,.01)
+        self.assertGreater(surface, core)
+        self.assertGreater(core, 20.)
+        # Both layers together receive the declared fraction of slip work plus rolling losses.
+        delta_energy = (.001*(surface-20.) + .002*(core-20.)) * 1.7e6 * tyre.area
+        self.assertAlmostEqual(delta_energy, .01*(.2*1000.+100.))
+        cooled, warmed = tyre.temperatures(50.,20.,20.,20.,15.,0.,0.,False,.01)
+        self.assertLess(cooled,50.)
+        self.assertGreater(warmed,20.)
+        airborne = tyre.temperatures(20.,20.,20.,40.,0.,0.,0.,False,.01)
+        self.assertEqual(airborne, (20.,20.))
+
     def test_dynamic_wheel_inertia_spinning_and_lock(self):
         sim = Vehicle({"friction_coefficient": .7, "drive_front_fraction": 0,
                        "front_wheel_inertia_kgm2": 1., "rear_wheel_inertia_kgm2": 1.,
@@ -64,6 +87,54 @@ class ContactTests(unittest.TestCase):
         fast = tyre.capacities(2000, 20, 1, speed=30, pressure=18)
         self.assertLess(fast[0], cold[0])
         self.assertLess(cold[0], optimum[0])
+
+    def test_combined_slip_peak_sliding_limit_and_wheel_momentum(self):
+        sim = Vehicle({"front_wheel_inertia_kgm2": .6, "front_tyre_peak_angle_deg": 8,
+                       "front_tyre_falloff": .73, "front_tyre_cx_mult": 1.08})
+        tyre = sim.tyres[0]
+        for slip in (0., .25, .99, 1., 1.01, 2., 10., 1.e7):
+            f, _ = tyre._friction(slip)
+            self.assertGreaterEqual(f, 0.)
+            self.assertLessEqual(f, 1.)
+        self.assertAlmostEqual(tyre._friction(1.)[0], 1.)
+        self.assertAlmostEqual(tyre._friction(1.e7)[0], .73, places=6)
+        self.assertAlmostEqual(tyre._friction(1.)[1], 0., places=8)
+        for velocity in (-20., 0., 20.):
+            for torque_force in (-4000., -500., 0., 500., 4000.):
+                spin = velocity/.3
+                fx, fy, new_spin = tyre.contact(spin, velocity, .3, torque_force, 0.,
+                                                3100., 3300., .1, .002)
+                self.assertAlmostEqual((new_spin-spin)*tyre.inertia, .002*.3*(torque_force-fx))
+                self.assertLessEqual(math.hypot(fx/3100., fy/3300.), 1.+1e-10)
+                self.assertGreater(fy, 0.)
+        rolling = tyre.contact(40., 12., .3, 0., 0., 3000., 3000., .08, .002)
+        locked = tyre.contact(0., 12., .3, 0., 15000., 3000., 3000., .08, .002)
+        self.assertEqual(locked[2], 0.)
+        self.assertLess(locked[0], -2000.)
+        self.assertLess(locked[1], rolling[1] / 5)
+        self.assertEqual(tyre.contact(0., 0., .3, 300., 400., 3000., 3000., 0., .002), (0.,0.,0.))
+        reverse = tyre.contact(0., -12., .3, 0., 15000., 3000., 3000., -.08, .002)
+        self.assertAlmostEqual(reverse[0], -locked[0])
+        self.assertAlmostEqual(reverse[1], -locked[1])
+
+    def test_camber_thrust_compression_growth_and_reset(self):
+        sim = Vehicle({axle+field: value for axle in ("front", "rear") for field, value in {
+            "_static_camber_deg": -1.5, "_tyre_camber_gain": .1, "_tyre_rate_n_per_m": 200000.,
+            "_tyre_pressure_spring_gain": 5000., "_tyre_radius_growth_m_per_rad_s": .00001,
+            "_tyre_cold_pressure_psi": 20., "_tyre_peak_angle_deg": 8., "_wheel_inertia_kgm2": .5
+        }.items()})
+        sim.u = 12.
+        sim.wheel_angular_speed_rad_s = [40.]*4
+        st = sim.step(0., 0., 0.)
+        self.assertLess(st["wheel_lateral_force_n"][0], 0.)
+        self.assertAlmostEqual(st["wheel_lateral_force_n"][0], -st["wheel_lateral_force_n"][1])
+        self.assertAlmostEqual(st["yaw_rate"], 0.)
+        self.assertTrue(all(r < .3 for r in st["wheel_loaded_radius_m"]))
+        self.assertTrue(all(r > .3 for r in st["wheel_rolling_radius_m"]))
+        tyre = sim.tyres[0]
+        self.assertEqual(tyre.loaded_radius(.3, 0., 20.), .3)
+        self.assertGreater(tyre.loaded_radius(.3, 1000., 25.), tyre.loaded_radius(.3, 1000., 20.))
+        self.assertEqual(sim.reset()["wheel_rolling_radius_m"], (.3,)*4)
 
     def test_cornering_load_transfer_conserves_normal_load(self):
         sim = Vehicle({"front_track_m": 1.6, "rear_track_m": 1.5})

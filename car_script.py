@@ -7,6 +7,26 @@ from lupa.lua54 import LuaError, LuaRuntime
 from garage_setup import read_ini
 
 
+def public_wheels(state):
+    """CSP's graphics/app wheel angles are degrees; physics-script angles are radians."""
+    result = {}
+    for i, steer in enumerate(state.wheel_steer_rad):
+        sn, cs = math.sin(steer), math.cos(steer)
+        fx, fy = state.wheel_longitudinal_force_n[i], state.wheel_lateral_force_n[i]
+        result[i] = dict(tyreRadius=state.wheel_radius_m[i],
+                         tyreLoadedRadius=state.wheel_loaded_radius_m[i],
+                         slipAngle=math.degrees(state.wheel_slip_angle_rad[i]),
+                         slipRatio=state.wheel_slip_ratio[i], ndSlip=state.wheel_normalized_slip[i],
+                         tyreStaticPressure=state.wheel_static_pressure_psi[i],
+                         tyrePressure=state.wheel_pressure_psi[i],
+                         tyreCoreTemperature=state.wheel_temperature_c[i],
+                         load=state.wheel_load_n[i], angularSpeed=state.wheel_angular_speed_rad_s[i],
+                         camber=math.degrees(state.wheel_camber_rad[i]), toeIn=-math.degrees(steer),
+                         fx=-(fx*cs+fy*sn), fy=fy*cs-fx*sn, mz=state.wheel_aligning_torque_nm[i],
+                         surfaceGrip=state.surface_grip[i])
+    return result
+
+
 def read_package(data_dir):
     """Provide Lua with text resources belonging to this car, without filesystem APIs."""
     sources, configs = {}, {}
@@ -43,6 +63,7 @@ class CarScript:
             raise ValueError(f"Cannot initialize car physics script: {error}") from error
         self.message = None
         self.events = {}
+        self.controller_inputs = {}
         self.wheel_torques = (0., 0., 0., 0.)
         self.engine_disconnected = False
 
@@ -55,7 +76,7 @@ class CarScript:
         def vec(x, y, z):
             return dict(x=x, y=y, z=z)
         car = dict(steer=-steer, gas=gas, brake=brake, gear=gear, brakeBias=p.brake_front_fraction,
-                   isInPit=in_pit, speedKmh=state.speed_kmh,
+                   isInPit=in_pit, speedKmh=state.speed_kmh, wheels=public_wheels(state),
                    extraA=bool(command.get("extra_a")), extraC=bool(command.get("extra_c")),
                    extraD=bool(command.get("extra_d")))
         physics = dict(dt=dt, gas=gas, brake=brake, gear=gear,
@@ -83,6 +104,8 @@ class CarScript:
             wheels[i] = dict(angularSpeed=spin, tyreRadius=radius, load=state.wheel_load_n[i],
                              fx=-(fx * ca + fy * sa), fy=fy * ca - fx * sa,
                              slipAngle=state.wheel_slip_angle_rad[i], slipRatio=state.wheel_slip_ratio[i],
+                             coreTemperature=state.wheel_temperature_c[i], ndSlip=state.wheel_normalized_slip[i],
+                             mz=state.wheel_aligning_torque_nm[i],
                              contactPoint=vec(state.x + sn*longitudinal + cs*lateral, state.wheel_contact_height_m[i],
                                               state.z + cs*longitudinal - sn*lateral),
                              contactNormal=vec(*state.wheel_contact_normal[i]), side=vec(wc, 0, -ws), look=vec(ws, 0, wc))
@@ -92,6 +115,7 @@ class CarScript:
             msg = output.message
             self.message = (str(msg.title)[:160], str(msg.text)[:1024], msg.kind == "illegal") if msg else None
             self.events = {name: dict(packet.items()) for name, packet in output.events.items()}
+            self.controller_inputs = dict(output.controllerInputs.items())
             self.wheel_torques = tuple(output.torques[i] for i in range(4))
             self.engine_disconnected = bool(output.disconnected)
             if not (output.electric or output.disconnected):

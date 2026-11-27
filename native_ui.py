@@ -20,7 +20,7 @@ def add_ui_args(parser):
     ui = parser.add_argument_group("native driving window")
     ui.add_argument("--windowed", action="store_true", help="drive in a resizable window instead of fullscreen")
     ui.add_argument("--size", metavar="WIDTHxHEIGHT", help="set windowed driving dimensions (default 1100x720)")
-    ui.add_argument("--camera", choices=CAMERAS, default="chase")
+    ui.add_argument("--camera", choices=CAMERAS, help="initial view (defaults to linked AC camera or chase)")
     ui.add_argument("--fps", default=60, type=int, help="render frame rate cap")
     ui.add_argument("--volume", type=int, choices=range(101), metavar="0..100",
                     help="car audio volume in percent (0 mutes)")
@@ -57,6 +57,9 @@ def run_ui(sim, args):
     from native_view import View
     from driving_audio import DrivingAudio
     from launcher import read_selection, selection_volume
+    from session_conditions import saved_camera
+
+    initial_camera = args.camera or saved_camera(sim.root)
 
     try:
         size = "1100x720" if args.size is None else args.size
@@ -95,7 +98,7 @@ def run_ui(sim, args):
             inputs.max_forward_gears = len(sim.driveline.ratios)
         view = View(s, window, sim)
         volume = args.volume if args.volume is not None else selection_volume(read_selection(sim.root / "selection.json"))
-        audio = DrivingAudio(sim, s, volume, args.camera)
+        audio = DrivingAudio(sim, s, volume, initial_camera)
         view.ac_pause_menu = bool(inputs.defaults)
         view.key_labels = {role: " / ".join(keys) or "—" for role, keys in inputs.key_names.items()}
         event = C.create_string_buffer(64)
@@ -104,7 +107,7 @@ def run_ui(sim, args):
         previous = time.monotonic()
         paused = show_help = quit_request = False
         calibration = None
-        camera_index = CAMERAS.index(args.camera)
+        camera_index = CAMERAS.index(initial_camera)
         cmd = {}
         editing = False
         while True:

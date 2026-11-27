@@ -14,6 +14,11 @@ from PIL import Image, ImageDraw, ImageFont
 from garage_setup import read_ini
 from ac_parameters import graphics_mount
 from lap_timing import lap_text
+from kn5 import SurfaceMaterial
+from driver_rig import DriverRig
+from instrument_panel import Instruments
+from scene_lighting import Daylight, sunlight
+from session_conditions import ac_config_file
 
 
 class GL:
@@ -46,6 +51,7 @@ class GL:
             "Rotatef": (f, f, f, f),
             "Scalef": (f, f, f),
             "DepthFunc": (u,),
+            "DepthMask": (b,),
             "LineWidth": (f,),
             "GenBuffers": (i, p),
             "BindBuffer": (u, u),
@@ -55,6 +61,7 @@ class GL:
             "DisableClientState": (u,),
             "VertexPointer": (i, u, i, p),
             "ColorPointer": (i, u, i, p),
+            "NormalPointer": (u, i, p),
             "TexCoordPointer": (i, u, i, p),
             "AlphaFunc": (u, f),
             "GetIntegerv": (u, p),
@@ -134,7 +141,7 @@ class Textures:
 class Geometry:
     def __init__(self, gl, meshes, textures, spatial=False):
         self.gl, self.groups = gl, []
-        vertices, colors, uv_arrays, blocks = [], [], [], {}
+        vertices, colors, normal_arrays, uv_arrays, blocks = [], [], [], [], {}
         total = 0
         self.min_y = math.inf
         min_z, max_z = math.inf, -math.inf
@@ -159,43 +166,24 @@ class Geometry:
             self.min_y = min(self.min_y, float(xyz[:, 1].min()))
             min_z = min(min_z, float(xyz[:, 2].min()))
             max_z = max(max_z, float(xyz[:, 2].max()))
-            # Area-weighted vertex normals supply low-cost diffuse shading for the
-            # original material colours, including meshes with inconsistent winding.
             tri = xyz[face]
-            normal = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-            normal[normal[:, 1] < 0] *= -1
-            index = face.ravel()
-            normals = np.column_stack(
-                [
-                    np.bincount(
-                        index, weights=np.repeat(normal[:, j], 3), minlength=len(xyz)
-                    )
-                    for j in range(3)
-                ]
-            )
-            normals /= np.maximum(1e-9, np.linalg.norm(normals, axis=1, keepdims=True))
-            light = np.clip(0.70 + 0.40 * (normals @ [-0.38, 0.83, 0.41]), 0.41, 1.12)
-            color = np.zeros((len(xyz), 4), np.uint8)
-            # A small sky reflection preserves the shape of bare carbon and black rubber.
-            sky = (
-                np.zeros(len(xyz))
-                if spatial
-                else 12 + 22 * np.maximum(0, normals @ [-0.26, 0.60, -0.75]) ** 4
-            )
-            if texture:
-                # Fixed-function diffuse lighting, modulated with the source albedo.
-                # Convert relative linear light to a multiplier for the sRGB texture;
-                # explicit zero lighting on placeholder materials remains black.
-                if len(mesh) > 6 and mesh[6] is not None:
-                    ambient, diffuse = mesh[6]
-                    sun = np.maximum(0.0, normals @ [-0.38, 0.83, 0.41])
-                    light = np.maximum(0.0, ambient + diffuse * sun) ** (1 / 2.2)
-                color[:, :3] = np.clip(255 * light[:, None], 0, 255)
-            else:
-                color[:, :3] = np.clip(
-                    np.asarray(rgb, dtype=float) * light[:, None] + sky[:, None], 0, 255
-                )
-            color[:, 3] = 255
+            normals = mesh[9] if len(mesh) > 9 else None
+            if normals is None or not np.isfinite(normals).all() or not normals.any():
+                normal = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+                normal[normal[:, 1] < 0] *= -1
+                index = face.ravel()
+                normals = np.column_stack([
+                    np.bincount(index, weights=np.repeat(col, 3), minlength=len(xyz))
+                    for col in normal.T])
+            normal_arrays.append(np.ascontiguousarray(normals, dtype=np.float32))
+            material = mesh[6] if len(mesh) > 6 else SurfaceMaterial()
+            casts_shadow = bool(mesh[10]) if len(mesh) > 10 else True
+            blend = len(mesh) > 11 and mesh[11] == 1
+            if len(mesh) > 11 and mesh[11] == 2:
+                alpha_test = True
+            color = np.full((len(xyz), 4), 255, np.uint8)
+            if not texture:
+                color[:, :3] = rgb
             vertices.append(xyz)
             colors.append(color)
             indices = face + total
@@ -212,25 +200,25 @@ class Geometry:
                 order = np.argsort(keys, kind="stable")
                 for part in np.split(order, np.flatnonzero(np.diff(keys[order])) + 1):
                     key = None if large[part[0]] else tuple(tile[part[0]])
-                    blocks.setdefault((texture, alpha_test, key, False, None), []).append(
+                    blocks.setdefault((texture, alpha_test, key, False, None, material, casts_shadow, blend), []).append(
                         indices[part]
                     )
             else:
                 cockpit_glass = len(mesh) > 7 and mesh[7]
                 part = mesh[8] if len(mesh) > 8 else None
-                blocks.setdefault((texture, alpha_test, None, cockpit_glass, part), []).append(indices)
-        self.ids = (C.c_uint * 4)()
-        gl.GenBuffers(4, self.ids)
+                blocks.setdefault((texture, alpha_test, None, cockpit_glass, part, material, casts_shadow, blend), []).append(indices)
+        self.ids = (C.c_uint * 5)()
+        gl.GenBuffers(5, self.ids)
         if not vertices:
             self.min_y = 0
             return
         self.length = max(max_z - min_z, 0.5)
         all_faces, offset = [], 0
-        for (texture, alpha_test, key, cockpit_glass, part), chunks in sorted(
-            blocks.items(), key=lambda entry: entry[0][:2]
+        for entry, chunks in sorted(
+            blocks.items(), key=lambda entry: (bool(entry[0][-1]), entry[0][0], entry[0][1])
         ):
             length = sum(chunk.size for chunk in chunks)
-            self.groups.append((texture, alpha_test, key, cockpit_glass, part, length, offset * 4))
+            self.groups.append((*entry, length, offset * 4))
             all_faces.extend(chunks)
             offset += length
         for target, id_, data in (
@@ -238,13 +226,14 @@ class Geometry:
             (0x8892, self.ids[1], np.concatenate(colors)),
             (0x8893, self.ids[2], np.concatenate(all_faces)),
             (0x8892, self.ids[3], np.concatenate(uv_arrays)),
+            (0x8892, self.ids[4], np.concatenate(normal_arrays)),
         ):
             gl.BindBuffer(target, id_)
             gl.BufferData(target, data.nbytes, data.ctypes.data, 0x88E4)
         gl.BindBuffer(0x8892, 0)
         gl.BindBuffer(0x8893, 0)
 
-    def draw(self, camera=None, cockpit=False, state=None):
+    def draw(self, camera=None, cockpit=False, state=None, lighting=None, shadow_center=None):
         gl = self.gl
         gl.EnableClientState(0x8074)
         gl.EnableClientState(0x8076)
@@ -256,8 +245,18 @@ class Geometry:
         gl.BindBuffer(0x8892, self.ids[3])
         gl.TexCoordPointer(2, 0x1406, 0, None)
         gl.EnableClientState(0x8078)
+        if lighting:
+            gl.EnableClientState(0x8075)
+            gl.BindBuffer(0x8892, self.ids[4])
+            gl.NormalPointer(0x1406, 0, None)
         material = None
-        for texture, alpha_test, key, cockpit_glass, part, count, offset in self.groups:
+        for texture, alpha_test, key, cockpit_glass, part, props, caster, blend, count, offset in self.groups:
+            if shadow_center is not None:
+                if not caster or blend:
+                    continue
+                if key is not None and (abs(35 * (key[0] + .5) - shadow_center[0]) > 250
+                                        or abs(35 * (key[1] + .5) - shadow_center[2]) > 250):
+                    continue
             if cockpit and cockpit_glass:
                 continue
             if camera is not None and key is not None:
@@ -270,7 +269,16 @@ class Geometry:
                     or abs(dx * cos - dz * sin) > max(0, depth) * aspect + 65
                 ):
                     continue
-            if material != (texture, alpha_test):
+            if material != (texture, alpha_test, props, blend):
+                if lighting:
+                    lighting.material(texture, props)
+                if blend:
+                    gl.Enable(0x0BE2)
+                    gl.BlendFunc(0x0302, 0x0303)
+                    gl.DepthMask(False)
+                else:
+                    gl.Disable(0x0BE2)
+                    gl.DepthMask(True)
                 if texture:
                     gl.Enable(0x0DE1)
                     gl.BindTexture(0x0DE1, texture)
@@ -278,10 +286,10 @@ class Geometry:
                     gl.Disable(0x0DE1)
                 if alpha_test:
                     gl.Enable(0x0BC0)
-                    gl.AlphaFunc(0x0204, 0.4)  # GL_GREATER
+                    gl.AlphaFunc(0x0204, props.alpha_ref)  # GL_GREATER
                 else:
                     gl.Disable(0x0BC0)
-                material = texture, alpha_test
+                material = texture, alpha_test, props, blend
             if part is not None and state is not None:
                 gl.PushMatrix()
                 pose_part(gl, part, state)
@@ -291,6 +299,9 @@ class Geometry:
                 gl.DrawElements(4, count, 0x1405, offset)
         gl.Disable(0x0DE1)
         gl.Disable(0x0BC0)
+        gl.DepthMask(True)
+        gl.Disable(0x0BE2)
+        gl.DisableClientState(0x8075)
         gl.DisableClientState(0x8078)
         gl.DisableClientState(0x8074)
         gl.DisableClientState(0x8076)
@@ -298,7 +309,7 @@ class Geometry:
         gl.BindBuffer(0x8893, 0)
 
     def close(self):
-        self.gl.DeleteBuffers(4, self.ids)
+        self.gl.DeleteBuffers(5, self.ids)
 
 
 def pose_part(gl, part, state):
@@ -396,6 +407,16 @@ def cockpit_pose(mesh_path, meshes):
             (low[2] + high[2]) / 2), pitch
 
 
+def cockpit_fov(root):
+    """Read vertical FOV from a library override or the linked AC player profile."""
+    config = ac_config_file(root, "camera_onboard.ini")
+    try:
+        angle = float(read_ini(config).get("MODE", {}).get("FOV", 56))
+    except (OSError, ValueError):
+        angle = 56.
+    return angle if 1 < angle < 179 else 56.
+
+
 def body_transform(state, ground, mesh_min_y):
     """Rigid pose tangent to the road below the vehicle; +X left, +Y up, +Z forward."""
     grade, crossfall = getattr(state, "road_gradient", (0., 0.))
@@ -417,6 +438,8 @@ class View:
         from app_overlay import AppOverlay
         self.apps_panel = AppOverlay(clipboard=sdl.clipboard_text)
         self.textures = Textures(g)
+        self.daylight = Daylight(sdl, g)
+        self.sun = sunlight(sim.conditions, sim.args.track_dir)
         track_mesh = getattr(sim.track, "render_mesh", None)
         self.real_track = bool(track_mesh)
         self.track = Geometry(
@@ -425,6 +448,7 @@ class View:
         car_mesh = getattr(sim, "car_mesh", None)
         self.has_body = bool(car_mesh)
         self.cockpit_eye, self.cockpit_pitch = cockpit_pose(sim.args.mesh, car_mesh)
+        self.cockpit_fov = cockpit_fov(sim.root)
         self.model_mount = None
         if sim.args.mesh:
             data = Path(sim.args.mesh).parent / "data"
@@ -436,6 +460,10 @@ class View:
         self.car = Geometry(
             g, car_mesh if car_mesh else heading_marker(), self.textures
         )
+        self.driver_rig, driver_mesh = DriverRig.load(sim.root, sim.car_dir, sim.skin_dir)
+        self.driver = Geometry(g, driver_mesh, self.textures) if driver_mesh else None
+        self.driver_angle = 0.
+        self.instruments = Instruments(sim, self.textures)
         self.tex = C.c_uint()
         g.GenTextures(1, C.byref(self.tex))
         g.BindTexture(0x0DE1, self.tex.value)
@@ -502,7 +530,8 @@ class View:
             view = None
         else:
             near = 0.03 if camera == "cockpit" else 0.13
-            top = near * math.tan(math.radians(30))
+            half_fov = math.radians(self.cockpit_fov / 2 if camera == "cockpit" else 30)
+            top = near * math.tan(half_fov)
             g.Frustum(-top * w / h, top * w / h, -top, top, near, 550)
             if camera == "cockpit":
                 pitch = self.cockpit_pitch
@@ -525,8 +554,9 @@ class View:
             matrix = np.eye(4, dtype=np.float32)
             matrix[:3, :3] = [right, upvec, -forward]
             matrix[:3, 3] = -matrix[:3, :3] @ eye
-            view = eye[0], eye[2], sn, cs, (w / h) * math.tan(math.radians(30))
+            view = eye[0], eye[2], sn, cs, (w / h) * math.tan(half_fov)
         g.MatrixMode(0x1700)
+        self.view_matrix = matrix
         g.LoadMatrixf(np.ascontiguousarray(matrix.T).ctypes.data)
         return view, ground, body
 
@@ -550,35 +580,42 @@ class View:
         g.Viewport(0, 0, w, h)
         g.ClearColor(0.63, 0.74, 0.79, 1)
         g.Clear(0x4100)
-        if camera != "map":
-            g.MatrixMode(0x1701)
-            g.LoadIdentity()
-            g.MatrixMode(0x1700)
-            g.LoadIdentity()
-            g.Disable(0x0B71)
-            g.Begin(7)
-            for sx, sy, tint in [
-                (-1, 1, (101, 156, 187)),
-                (1, 1, (101, 156, 187)),
-                (1, -0.25, (205, 219, 219)),
-                (-1, -0.25, (205, 219, 219)),
-            ]:
-                g.Color4ub(*tint, 255)
-                g.Vertex2f(sx, sy)
-            g.End()
-            g.Enable(0x0B71)
         view, ground, body = self.projection(w, h, camera, st)
+        if camera != "map":
+            self.daylight.sky(self.view_matrix, self.sun, w/h, view[-1] * h/w)
         if not self.real_track:
             g.Color4ub(122, 137, 111, 255)
             g.Begin(7)
             for dx, dz in ((-1600, -1600), (-1600, 1600), (1600, 1600), (1600, -1600)):
                 g.Vertex3f(st.x + dx, ground - 0.35, st.z + dz)
             g.End()
-        self.track.draw(view)
+        if self.driver is not None and st.steering_angle_deg != self.driver_angle:
+            self.driver_angle = st.steering_angle_deg
+            positions, normals = self.driver_rig.pose(self.driver_angle)
+            for buffer, data in ((self.driver.ids[0], positions), (self.driver.ids[4], normals)):
+                g.BindBuffer(0x8892, buffer)
+                g.BufferData(0x8892, data.nbytes, data.ctypes.data, 0x88E8)
+            g.BindBuffer(0x8892, 0)
+        use_shadows = camera != "map" and self.real_track
+        light = np.eye(4)
+        if use_shadows:
+            light = self.daylight.shadows(self.track, self.car, self.driver, st, body, ground, self.sun)
+            g.Viewport(0, 0, w, h)
+            self.projection(w, h, camera, st)
+        self.daylight.begin(self.view_matrix, light, self.sun, use_shadows)
+        self.track.draw(view, lighting=self.daylight)
         if camera != "nose" and (camera != "cockpit" or self.has_body):
             g.PushMatrix()
             g.MultMatrixf(np.ascontiguousarray(body.T, dtype=np.float32).ctypes.data)
-            self.car.draw(cockpit=camera == "cockpit", state=st)
+            self.car.draw(cockpit=camera == "cockpit", state=st, lighting=self.daylight)
+            if self.driver is not None:
+                self.driver.draw(cockpit=camera == "cockpit", lighting=self.daylight)
+            g.PopMatrix()
+        self.daylight.end()
+        if camera in ("cockpit", "chase") and self.instruments.items:
+            g.PushMatrix()
+            g.MultMatrixf(np.ascontiguousarray(body.T, dtype=np.float32).ctypes.data)
+            self.instruments.draw(g, st, cmd, self.sim.car_script, pose_part)
             g.PopMatrix()
         if camera == "map":
             g.Disable(0x0B71)
@@ -767,6 +804,9 @@ class View:
         Image.fromarray(np.flipud(image)).save(p)
 
     def close(self):
+        if self.driver is not None:
+            self.driver.close()
+        self.daylight.close()
         self.car.close()
         self.track.close()
         self.gl.DeleteTextures(1, C.byref(self.tex))

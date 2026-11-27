@@ -11,8 +11,9 @@ from unittest.mock import Mock, call
 
 import numpy as np
 
-from kn5 import cockpit_glazing, load_kn5, moving_part
-from native_view import View, cockpit_pose, Geometry
+from kn5 import SurfaceMaterial, cockpit_glazing, load_kn5, moving_part
+from scene_lighting import sunlight, shadow_projection
+from native_view import View, cockpit_pose, cockpit_fov, Geometry
 
 
 class PartAnimationTests(unittest.TestCase):
@@ -46,6 +47,29 @@ class PartAnimationTests(unittest.TestCase):
             load_kn5(path, geometry=False, physics_meshes=physics, car_collider=True)
             self.assertEqual([part[0] for part in physics], ["Shell"])
 
+    def test_visible_marker_proxies_and_children_do_not_cover_the_start(self):
+        def string(s):
+            return struct.pack("<I", len(s))+s.encode()
+        def node(name, children):
+            return (struct.pack("<I", 1) + string(name) + struct.pack("<IB", len(children), 1)
+                    + np.eye(4, dtype="<f4").tobytes() + b"".join(children))
+        def mesh(name):
+            stream = np.zeros((3, 11), dtype="<f4")
+            stream[:, :3] = ((0, 0, 0), (0, 1, 0), (1, 0, 0))
+            stream[:, 4] = 1.
+            return (struct.pack("<I", 2) + string(name) + struct.pack("<IBBBBI", 0, 1, 1, 1, 0, 3)
+                    + stream.tobytes() + struct.pack("<I3H", 3, 0, 1, 2) + bytes(32) + b"\1")
+        material = string("paint") + string("ksPerPixel") + bytes(14)
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "grid.kn5"
+            path.write_bytes(b"sc6969"+struct.pack("<III", 5, 0, 1)+material
+                             +node("scene", [node("AC_START_0", [mesh("yellow cube")]),
+                                             mesh("AC_TIME_0_L"), mesh("AC_PIT_7_SIGN")]))
+            meshes, nodes, info = load_kn5(path, textured=True)
+        self.assertIn("AC_START_0", nodes)
+        self.assertEqual((len(meshes), info["triangles"]), (1, 1))
+        np.testing.assert_allclose(meshes[0][9], [[0., 1., 0.]]*3)
+
     def test_animated_and_body_meshes_keep_separate_draw_transforms(self):
         transform = np.eye(4)
         transform[3, :3] = [1., 2., 3.]
@@ -62,7 +86,7 @@ class PartAnimationTests(unittest.TestCase):
         gl = Mock()
         model = Geometry.__new__(Geometry)
         model.gl, model.ids = gl, (1, 2, 3, 4)
-        model.groups = [(0, False, None, False, part, 3, offset * 12)
+        model.groups = [(0, False, None, False, part, SurfaceMaterial(), True, 0, 3, offset * 12)
                         for offset, part in enumerate((None, wheel, upright, handwheel))]
         state = SimpleNamespace(steering_angle_deg=-40., wheel_steer_rad=(.10, .08, 0., 0.),
                                 wheel_rotation_rad=(2., 3., 4., 5.))
@@ -83,6 +107,7 @@ class ViewOrientationTests(unittest.TestCase):
         self.view.gl.LoadMatrixf.side_effect = self.capture_matrix
         self.view.car = SimpleNamespace(length=4.0, min_y=-0.2)
         self.view.cockpit_eye, self.view.cockpit_pitch = (0, 1.0, 0.2), .06
+        self.view.cockpit_fov = 56.
         self.view.sim = SimpleNamespace(track=SimpleNamespace(height_at=lambda x, z: 3.0))
         self.pose = SimpleNamespace(x=31.0, z=-17.0, heading=math.radians(57))
 
@@ -141,6 +166,37 @@ class ViewOrientationTests(unittest.TestCase):
                 self.assertAlmostEqual((y - surface) / math.sqrt(1 + grade**2 + crossfall**2), .015)
         self.view.projection(800, 600, "chase", self.pose)
         self.assertAlmostEqual(self.matrix[0, 1], 0.)  # Chase horizon stays level in bank.
+
+    def test_cockpit_field_of_view_uses_library_then_linked_settings(self):
+        with TemporaryDirectory() as folder:
+            root, profile = Path(folder) / "local", Path(folder) / "profile"
+            root.mkdir()
+            profile.mkdir()
+            (profile / "controls.ini").touch()
+            (root / "ac-controls.ini").symlink_to(profile / "controls.ini")
+            (profile / "camera_onboard.ini").write_text("[MODE]\nFOV=74")
+            self.assertEqual(cockpit_fov(root), 74)
+            ini = root / "camera_onboard.ini"
+            ini.write_text("[MODE]\nFOV=48")
+            self.assertEqual(cockpit_fov(root), 48)
+            ini.write_text("[MODE]\nFOV=nan")
+            self.assertEqual(cockpit_fov(root), 56)
+        self.view.cockpit_fov = 74
+        self.view.projection(800, 600, "cockpit", self.pose)
+        top, near = self.view.gl.Frustum.call_args.args[3:5]
+        self.assertAlmostEqual(top/near, math.tan(math.radians(37)))
+
+    def test_shadow_depth_and_solar_path_at_horizon_and_zenith(self):
+        center = np.array([3., 1., -2.])
+        for direction in ((1., 0., 0.), (0., 1., 0.), (0., -1., 0.)):
+            conditions = SimpleNamespace(sun_direction=direction)
+            sun = sunlight(conditions, None)
+            proj = shadow_projection(center, sun, 100)
+            np.testing.assert_allclose(proj @ [*center, 1], [0., 0., 0., 1.], atol=1e-8)
+            self.assertLess((proj @ [*(center + sun), 1])[2], 0.)
+        night = sunlight(SimpleNamespace(sun_direction=None, sun_angle_deg=180), None)
+        self.assertLess(night[1], 0.)
+        self.assertAlmostEqual(np.linalg.norm(night), 1.)
 
     def test_packed_car_or_invalid_eyes_use_mesh_bounds(self):
         vertices = np.array([[-1, -.2, -2], [1, 1.3, 2]])

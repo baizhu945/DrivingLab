@@ -83,6 +83,10 @@ def vehicle_configuration(car_dir, config=None):
         model["steering_ratio"] = ratio
     if not any(key in explicit for key in ("steering_lock_deg", "steering_ratio", "steering_curve")):
         model.update(linkage_curve(controls, suspensions.get("FRONT", {})))
+    if "front_static_camber_deg" in explicit and "steering_camber_curve" in model:
+        shift = math.radians(float(explicit["front_static_camber_deg"]) - model.get("front_static_camber_deg", 0.))
+        model["steering_camber_curve"] = [(angle, left + shift, right + shift)
+                                          for angle, left, right in model["steering_camber_curve"]]
     # A rack-only mod may expose a placeholder ratio even with missing hardpoints.
     if ("steering_ratio" not in model and "steering_ratio" not in explicit
             and model.get("steering_lock_deg", 0) / Parameters.steering_ratio >= 80):
@@ -90,6 +94,9 @@ def vehicle_configuration(car_dir, config=None):
     # Tabulated source data usually takes priority over scalar defaults. A
     # scalar explicitly selected in vehicle.json overrides the imported table.
     for axle in ("front", "rear"):
+        if any(key in explicit for key in ("tyre_heat_capacity_j_per_k", "heat_loss_fraction",
+                                           "cooling_rate_per_s", "road_heat_transfer_per_s")):
+            model.pop(axle + "_tyre_tread_area_m2", None)
         if "cornering_stiffness_" + axle + "_n_per_rad" in explicit:
             model.pop(axle + "_tyre_peak_angle_deg", None)
         for axis in ("x", "y"):
