@@ -210,7 +210,7 @@ class TrackRules:
         self._origin[:] = (state.x, ground+self._height, state.z)
         return dict(x=state.x, y=float(self._origin[1]), z=state.z, time=state.time_s,
                     speed=state.speed_kmh, heading=state.heading, number=getattr(state,"lap",self._lap_number),
-                    steer=math.radians(getattr(state,"steering_angle_deg",0)/self._params.steering_ratio),
+                    steering=getattr(state, "wheel_steer_rad", (0.,)*4),
                     valid=getattr(state,"is_lap_valid",True))
 
     def _current(self):

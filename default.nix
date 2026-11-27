@@ -9,7 +9,8 @@ let
     categories = [ "Game" "Simulation" ];
   };
   modules = [
-    "main.py" "vehicle.py" "track.py" "kn5.py" "csp_config.py" "controls.py"
+    "main.py" "vehicle.py" "tyre_model.py" "ac_parameters.py" "road_surface.py" "driveline.py"
+    "track.py" "kn5.py" "csp_config.py" "controls.py"
     "native_ui.py" "native_view.py" "native_controls.py"
     "content_library.py" "launcher.py" "launcher_preview.py" "bindings_ui.py"
     "app_library.py" "app_runtime.py" "app_host.lua" "app_overlay.py" "session_apps.py"

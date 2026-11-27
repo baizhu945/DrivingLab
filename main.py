@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from content_library import ContentLibrary
+from driveline import Driveline
 from controls import CSVDriver, ExternalDriver, PythonDriver
 from kn5 import load_kn5
 from lap_timing import DeclaredPenalties, LapTiming
@@ -27,12 +28,13 @@ class Simulation:
         self.track = Track(args.track_dir, geometry=not args.headless, spawn=spawn)
         self.car_mesh = []
         if args.mesh and not args.headless:
-            self.car_mesh = load_kn5(args.mesh, textured=True, texture_dir=args.textures)[0]
+            self.car_mesh = load_kn5(args.mesh, textured=True, texture_dir=args.textures, animate=True)[0]
             if not self.car_mesh:
                 raise ValueError(f"车辆模型中没有可绘制的静态网格：{args.mesh.name}")
         from garage_setup import vehicle_configuration
         car_dir = args.mesh.parent if args.mesh else None
         self.vehicle = Vehicle(config=vehicle_configuration(car_dir, args.vehicle_config), dt=self.dt)
+        self.driveline = Driveline.from_car(car_dir, self.vehicle.parameters)
         self.script_dir = None
         if car_dir and not getattr(args, "no_car_script", False) and (car_dir / "data/script.lua").is_file():
             self.script_dir = car_dir / "data"
@@ -68,8 +70,11 @@ class Simulation:
         if self.args.heading is not None:
             heading = math.radians(self.args.heading)
         self.state = SimpleNamespace(**self.vehicle.reset(x, z, heading))
+        if self.driveline:
+            self.driveline.reset()
         self.state.lap = 0
         self.car_script = self.script_error = None
+        self.observe()
         if self.script_dir is not None:
             from car_script import CarScript
             try:
@@ -84,7 +89,6 @@ class Simulation:
             rules = TrackRules(self.args.track_dir, self.car_dir, self.car_id or "default",
                                self.track_id or "default", self.vehicle.parameters)
         self.timing = LapTiming(self.track, rules, self.root, self.car_id, self.track_id)
-        self.observe()
         rules.update(self.state, 0., self.track.height_at(x, z))
         self.apps = SessionApps(self.root, self.car_dir, self.car_name, self.state)
         duration = self.csv.duration if self.csv else math.inf
@@ -113,6 +117,11 @@ class Simulation:
     def observe(self):
         s = self.state
         progress = self.track.progress(s.x, s.z)
+        grip, gradient, heights, normals = self.track.wheel_contacts(s, self.vehicle.parameters)
+        self.vehicle.surface_grip = s.surface_grip = grip
+        self.vehicle.road_gradient = s.road_gradient = gradient
+        s.wheel_contact_height_m, s.wheel_contact_normal = heights, normals
+        s.position_ac_world_y_m = self.track.height_at(s.x, s.z) + self.vehicle.parameters.cg_height_m
         lookahead = max(4., min(12., 4. + .18*s.speed_kmh))
         target = (progress * self.track.length + lookahead) % self.track.length
         j = min(len(self.track.center)-1, int(np.searchsorted(self.track._cum, target, side='right'))-1)
@@ -143,7 +152,16 @@ class Simulation:
         action.update(gear=command.get("gear",1), enabled=command.get("enabled",True))
         last = self.state
         forces = self.script_update(command)
+        use_engine = self.driveline is not None and not (forces and self.car_script.engine_disconnected)
+        if use_engine:
+            torques = self.driveline.drive(action, last, self.dt)
+            if forces:
+                torques = tuple(a+b for a,b in zip(torques, self.car_script.wheel_torques))
+            forces = dict(wheel_torques=torques)
         s = self.state = SimpleNamespace(**self.vehicle.step(**action, **forces))
+        if use_engine:
+            s.engine_rpm = self.driveline.rpm
+            s.transmission_gear = self.driveline.gear
         self.tick += 1
         s.lap = self.timing.completed
         self.observe()

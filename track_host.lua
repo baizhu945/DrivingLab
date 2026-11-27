@@ -160,7 +160,7 @@ local function dispatch(op,frame,dt)
     car.isLapValid=frame.valid
     if op=='lap' then car.previousLapTimeMs=frame.raw;car.isLastLapValid=frame.valid end
     for i,w in ipairs(geometry.wheels) do
-      local angle=frame.heading+(i<=2 and frame.steer or 0)
+      local angle=frame.heading+frame.steering[i]
       car.wheels[i-1]={position=to_world(w.position),look=vec(math.sin(angle),0,math.cos(angle)),
                        tyreRadius=w.radius,tyreWidth=w.width}
     end

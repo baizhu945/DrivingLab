@@ -189,9 +189,10 @@ class LuaApp:
     def _car_fields(state, ground):
         return dict(index=0, speedKmh=state.speed_kmh, steer=-state.steering_angle_deg,
                     gas=state.throttle_pct / 100, brake=state.brake_pct / 100,
-                    clutch=state.clutch_pct / 100, gear=state.gear,
+                    clutch=state.clutch_pct / 100, gear=getattr(state, "transmission_gear", state.gear),
+                    rpm=getattr(state, "engine_rpm", 0.),
                     timestamp=state.time_s * 1000,
-                    position=dict(x=state.x, y=ground, z=state.z),
+                    position=dict(x=state.x, y=getattr(state, "position_ac_world_y_m", ground), z=state.z),
                     acceleration=dict(x=state.acceleration_body_y_g, y=state.acceleration_body_z_g,
                                       z=state.acceleration_body_x_g))
 

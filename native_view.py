@@ -35,6 +35,7 @@ class GL:
             "MatrixMode": (u,),
             "LoadIdentity": (),
             "LoadMatrixf": (p,),
+            "MultMatrixf": (p,),
             "Ortho": (d, d, d, d, d, d),
             "Frustum": (d, d, d, d, d, d),
             "Viewport": (i, i, i, i),
@@ -210,12 +211,13 @@ class Geometry:
                 order = np.argsort(keys, kind="stable")
                 for part in np.split(order, np.flatnonzero(np.diff(keys[order])) + 1):
                     key = None if large[part[0]] else tuple(tile[part[0]])
-                    blocks.setdefault((texture, alpha_test, key, False), []).append(
+                    blocks.setdefault((texture, alpha_test, key, False, None), []).append(
                         indices[part]
                     )
             else:
                 cockpit_glass = len(mesh) > 7 and mesh[7]
-                blocks.setdefault((texture, alpha_test, None, cockpit_glass), []).append(indices)
+                part = mesh[8] if len(mesh) > 8 else None
+                blocks.setdefault((texture, alpha_test, None, cockpit_glass, part), []).append(indices)
         self.ids = (C.c_uint * 4)()
         gl.GenBuffers(4, self.ids)
         if not vertices:
@@ -223,11 +225,11 @@ class Geometry:
             return
         self.length = max(max_z - min_z, 0.5)
         all_faces, offset = [], 0
-        for (texture, alpha_test, key, cockpit_glass), chunks in sorted(
+        for (texture, alpha_test, key, cockpit_glass, part), chunks in sorted(
             blocks.items(), key=lambda entry: entry[0][:2]
         ):
             length = sum(chunk.size for chunk in chunks)
-            self.groups.append((texture, alpha_test, key, cockpit_glass, length, offset * 4))
+            self.groups.append((texture, alpha_test, key, cockpit_glass, part, length, offset * 4))
             all_faces.extend(chunks)
             offset += length
         for target, id_, data in (
@@ -241,7 +243,7 @@ class Geometry:
         gl.BindBuffer(0x8892, 0)
         gl.BindBuffer(0x8893, 0)
 
-    def draw(self, camera=None, cockpit=False):
+    def draw(self, camera=None, cockpit=False, state=None):
         gl = self.gl
         gl.EnableClientState(0x8074)
         gl.EnableClientState(0x8076)
@@ -254,7 +256,7 @@ class Geometry:
         gl.TexCoordPointer(2, 0x1406, 0, None)
         gl.EnableClientState(0x8078)
         material = None
-        for texture, alpha_test, key, cockpit_glass, count, offset in self.groups:
+        for texture, alpha_test, key, cockpit_glass, part, count, offset in self.groups:
             if cockpit and cockpit_glass:
                 continue
             if camera is not None and key is not None:
@@ -279,7 +281,13 @@ class Geometry:
                 else:
                     gl.Disable(0x0BC0)
                 material = texture, alpha_test
-            gl.DrawElements(4, count, 0x1405, offset)
+            if part is not None and state is not None:
+                gl.PushMatrix()
+                pose_part(gl, part, state)
+                gl.DrawElements(4, count, 0x1405, offset)
+                gl.PopMatrix()
+            else:
+                gl.DrawElements(4, count, 0x1405, offset)
         gl.Disable(0x0DE1)
         gl.Disable(0x0BC0)
         gl.DisableClientState(0x8078)
@@ -290,6 +298,20 @@ class Geometry:
 
     def close(self):
         self.gl.DeleteBuffers(4, self.ids)
+
+
+def pose_part(gl, part, state):
+    """Pose pretransformed vertices about the model-space pivot of their own dummy."""
+    x, y, z = part.pivot
+    gl.Translatef(x, y, z)
+    if part.kind == "handwheel":
+        # Positive driver input moves the top of the handwheel to the driver's left (+X).
+        gl.Rotatef(-state.steering_angle_deg, *part.axis)
+    else:
+        gl.Rotatef(math.degrees(state.wheel_steer_rad[part.wheel]), 0, 1, 0)
+        if part.kind == "wheel":
+            gl.Rotatef(math.degrees(state.wheel_rotation_rad[part.wheel]), *part.axis)
+    gl.Translatef(-x, -y, -z)
 
 
 def heading_marker():
@@ -373,6 +395,20 @@ def cockpit_pose(mesh_path, meshes):
             (low[2] + high[2]) / 2), pitch
 
 
+def body_transform(state, ground, mesh_min_y):
+    """Rigid pose tangent to the road below the vehicle; +X left, +Y up, +Z forward."""
+    grade, crossfall = getattr(state, "road_gradient", (0., 0.))
+    sn, cs = math.sin(state.heading), math.cos(state.heading)
+    yaw = np.array([[cs, 0., sn], [0., 1., 0.], [-sn, 0., cs]])
+    up = np.array([-crossfall, 1., -grade]) / math.sqrt(1 + grade**2 + crossfall**2)
+    ahead = np.array([0., grade, 1.]) / math.hypot(1., grade)
+    pose = np.eye(4)
+    pose[:3, :3] = yaw @ np.column_stack((np.cross(up, ahead), up, ahead))
+    # Preserve CG plan position and lift the mesh bottom 15 mm normal to the surface.
+    pose[:3, 3] = [state.x, ground + (.015 - mesh_min_y) / up[1], state.z]
+    return pose
+
+
 class View:
     def __init__(self, sdl, window, sim):
         self.sdl, self.window, self.sim = sdl, window, sim
@@ -432,6 +468,7 @@ class View:
             if hasattr(self.sim.track, "height_at")
             else 0.0
         )
+        body = body_transform(state, ground, self.car.min_y)
         g.MatrixMode(0x1701)
         g.LoadIdentity()
         if camera == "map":
@@ -455,12 +492,8 @@ class View:
             top = near * math.tan(math.radians(30))
             g.Frustum(-top * w / h, top * w / h, -top, top, near, 550)
             if camera == "cockpit":
-                left, up, ahead = self.cockpit_eye
                 pitch = self.cockpit_pitch
-                # Use the same translation and Y rotation as the car mesh.
-                eye = np.array([x + left * cs + ahead * sn,
-                                ground + 0.015 - self.car.min_y + up,
-                                z - left * sn + ahead * cs])
+                eye = body[:3, :3] @ self.cockpit_eye + body[:3, 3]
             else:
                 length = self.car.length
                 dist, up, pitch = (
@@ -468,12 +501,13 @@ class View:
                     if camera == "nose"
                     else (1.6 * length, 0.75 * length, 0.18)
                 )
-                eye = np.array([x - dist * sn, ground + up, z - dist * cs])
-            forward = np.array(
-                [sn * math.cos(pitch), -math.sin(pitch), cs * math.cos(pitch)]
-            )
+                camera_up = body[:3, 1] if camera == "nose" else np.array([0., 1., 0.])
+                eye = np.array([x, ground, z]) - dist * body[:3, 2] + up * camera_up
             # AC local +X points left and +Z forward; OpenGL eye +X points right.
-            right = np.array([-cs, 0, sn])
+            # The chase camera follows grade but keeps a level lateral horizon.
+            right = np.array([-cs, 0, sn]) if camera == "chase" else -body[:3, 0]
+            camera_up = np.cross(right, body[:3, 2])
+            forward = math.cos(pitch)*body[:3, 2] - math.sin(pitch)*camera_up
             upvec = np.cross(right, forward)
             matrix = np.eye(4, dtype=np.float32)
             matrix[:3, :3] = [right, upvec, -forward]
@@ -481,7 +515,7 @@ class View:
             view = eye[0], eye[2], sn, cs, (w / h) * math.tan(math.radians(30))
         g.MatrixMode(0x1700)
         g.LoadMatrixf(np.ascontiguousarray(matrix.T).ctypes.data)
-        return view, ground
+        return view, ground, body
 
     def panel(self, image, x, y):
         gl = self.gl
@@ -520,19 +554,18 @@ class View:
                 g.Vertex2f(sx, sy)
             g.End()
             g.Enable(0x0B71)
-        view, ground = self.projection(w, h, camera, st)
-        # Geometric ground remains visible outside the source mesh and in the fallback.
-        g.Color4ub(122, 137, 111, 255)
-        g.Begin(7)
-        for dx, dz in ((-1600, -1600), (-1600, 1600), (1600, 1600), (1600, -1600)):
-            g.Vertex3f(st.x + dx, ground - 0.35, st.z + dz)
-        g.End()
+        view, ground, body = self.projection(w, h, camera, st)
+        if not self.real_track:
+            g.Color4ub(122, 137, 111, 255)
+            g.Begin(7)
+            for dx, dz in ((-1600, -1600), (-1600, 1600), (1600, 1600), (1600, -1600)):
+                g.Vertex3f(st.x + dx, ground - 0.35, st.z + dz)
+            g.End()
         self.track.draw(view)
         if camera != "nose" and (camera != "cockpit" or self.has_body):
             g.PushMatrix()
-            g.Translatef(st.x, ground + 0.015 - self.car.min_y, st.z)
-            g.Rotatef(math.degrees(st.heading), 0, 1, 0)
-            self.car.draw(cockpit=camera == "cockpit")
+            g.MultMatrixf(np.ascontiguousarray(body.T, dtype=np.float32).ctypes.data)
+            self.car.draw(cockpit=camera == "cockpit", state=st)
             g.PopMatrix()
         if camera == "map":
             g.Disable(0x0B71)
@@ -625,7 +658,8 @@ class View:
         d = ImageDraw.Draw(hud)
         label(d, 13, 12, f"{abs(st.speed_kmh):.0f}", 40, bold=True)
         label(d, 14, 65, "km/h", 14, color=(181, 201, 191))
-        gear = {1: "D", 0: "N", -1: "R"}.get(st.gear, str(st.gear))
+        gear = ("N" if st.gear == 0 else "R" if st.gear < 0
+                else str(getattr(st, "transmission_gear", "D")))
         label(d, 105, 14, str(gear), 32, color=(251, 210, 89), bold=True)
         label(d, 105, 65, "GEAR", 11, color=(181, 201, 191))
         enabled = bool(getattr(st, "enabled", cmd.get("enabled", True)))

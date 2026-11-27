@@ -4,6 +4,7 @@ Transforms are serialized as DirectX row-vector matrices. Read user assets in pl
 
 import io
 import struct
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -56,8 +57,43 @@ def cockpit_glazing(shader, names, blended):
     return blended and any(part in name for part in ("glass", "windscreen", "windshield", "window"))
 
 
+@dataclass(frozen=True)
+class MovingPart:
+    kind: str
+    wheel: int | None
+    pivot: tuple
+    axis: tuple
+
+
+def moving_part(name, transform, inherited):
+    """Assign meshes to AC's rigid wheel and steering dummies, including descendants."""
+    name = name.upper()
+    if name in ("STEER_HR", "STEER_LR"):
+        kind, wheel, axis_index = "handwheel", None, 2
+    else:
+        prefix, _, suffix = name.partition("_")
+        corners = ("LF", "RF", "LR", "RR")
+        if suffix not in corners or prefix not in ("WHEEL", "DISC", "HUB", "SUSP"):
+            return inherited
+        wheel = corners.index(suffix)
+        if inherited and inherited.wheel == wheel and inherited.kind == "wheel":
+            # A nested hub/rim/disc belongs to the rolling assembly, once.
+            return inherited
+        kind = "wheel" if prefix in ("WHEEL", "DISC") else "upright"
+        axis_index = 0
+    axis = transform[axis_index, :3].astype(float)
+    norm = np.linalg.norm(axis)
+    if norm < 1e-7:
+        return inherited
+    axis /= norm
+    if axis[axis_index] < 0:
+        axis = -axis
+    return MovingPart(kind, wheel, tuple(transform[3, :3]), tuple(axis))
+
+
 def load_kn5(
-    filename, geometry=True, textured=False, texture_dir=None, material_overrides=None
+    filename, geometry=True, textured=False, texture_dir=None, material_overrides=None, *,
+    animate=False, physics_meshes=None
 ):
     """Read ordinary static KN5 meshes and node transforms; optional diffuse UV/skin."""
     r = Reader(Path(filename))
@@ -123,7 +159,7 @@ def load_kn5(
             )
         textures.clear()
 
-        def visit(parent, enabled, depth):
+        def visit(parent, enabled, depth, part=None):
             if depth > 180:
                 raise ValueError("KN5 scene graph is too deep")
             kind, name, count = r.u32(3), r.string(), r.u32(100000)
@@ -133,6 +169,8 @@ def load_kn5(
                 if not np.isfinite(parent).all():
                     raise ValueError("Invalid node matrix")
                 nodes[name] = parent.copy()
+                if animate:
+                    part = moving_part(name, parent, part)
             elif kind in (2, 3):
                 _, visible, transparent = r.read(3)
                 if kind == 3:
@@ -141,7 +179,8 @@ def load_kn5(
                         r.read(64)
                 n = r.u32(2000000)
                 stride = 44 if kind == 2 else 76
-                if geometry:
+                physical = physics_meshes is not None and kind == 2 and name[:1].isdigit()
+                if geometry or physical:
                     raw = r.read(n * stride)
                     indices = np.frombuffer(r.read(r.u32(12000000) * 2), dtype="<u2")
                 else:
@@ -155,21 +194,9 @@ def load_kn5(
                     r.read(16)
                     renderable = bool(r.read(1)[0])
                 info["static" if kind == 2 else "skinned"] += 1
-                if (
-                    geometry
-                    and kind == 2
-                    and active
-                    and visible
-                    and renderable
-                    and n
-                    and indices.size
-                    and near <= 0.01
-                ):
-                    if (
-                        indices.size % 3
-                        or int(indices.max()) >= n
-                        or mat_id >= len(mats)
-                    ):
+                render = geometry and kind == 2 and active and visible and renderable and near <= 0.01
+                if (physical or render) and n and indices.size:
+                    if indices.size % 3 or int(indices.max()) >= n:
                         raise ValueError(f"Invalid mesh: {name}")
                     xyz = np.frombuffer(raw, dtype="<f4").reshape(n, stride // 4)[:, :3]
                     xyz = np.ascontiguousarray(
@@ -177,6 +204,12 @@ def load_kn5(
                     )
                     if not np.isfinite(xyz).all():
                         raise ValueError("Invalid mesh coordinate")
+                    tris = np.ascontiguousarray(indices.reshape(-1, 3), dtype=np.uint32)
+                    if physical:
+                        physics_meshes.append((name, xyz, tris))
+                if render and n and indices.size:
+                    if mat_id >= len(mats):
+                        raise ValueError(f"Invalid mesh material: {name}")
                     matname, color, image, alpha, lighting, shader, blend_mode = mats[mat_id]
                     label = (matname + " " + name).lower()
                     if not color:
@@ -195,23 +228,24 @@ def load_kn5(
                             if word in label:
                                 color = col
                                 break
-                    tris = np.ascontiguousarray(indices.reshape(-1, 3), dtype=np.uint32)
                     mesh = (xyz, tris, color)
-                    if textured:
+                    if textured or animate:
                         glazing = cockpit_glazing(shader, label, bool(blend_mode or transparent))
                         uv = None
-                        if image is not None:
+                        if textured and image is not None:
                             uv = np.ascontiguousarray(
                                 np.frombuffer(raw, dtype="<f4").reshape(n, stride // 4)[:, 6:8],
                                 dtype=np.float32,
                             )
-                        mesh += (uv, image, alpha, lighting, glazing)
+                        mesh += (uv, image if textured else None, alpha, lighting, glazing)
+                    if animate:
+                        mesh += (part,)
                     meshes.append(mesh)
                     info["triangles"] += len(tris)
             else:
                 raise ValueError(f"Unknown node type {kind}")
             for _ in range(count):
-                visit(parent, active, depth + 1)
+                visit(parent, active, depth + 1, part)
 
         visit(np.eye(4, dtype=np.float32), True, 0)
         return meshes, nodes, info

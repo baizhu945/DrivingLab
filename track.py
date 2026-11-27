@@ -11,6 +11,7 @@ import numpy as np
 
 from kn5 import load_kn5
 from csp_config import replacements, sections
+from road_surface import RoadSurface
 
 
 def base_kn5(directory, preferred=None):
@@ -109,16 +110,23 @@ def track_models(directory):
     return tuple(models[n] for n in sorted(models))
 
 
-def _load_scene(models, geometry=False, texture_dir=None, overrides=None):
+def _load_scene(models, geometry=False, texture_dir=None, overrides=None, physics=None):
     nodes, meshes = {}, []
     info = dict(static=0, skinned=0, triangles=0)
     for model in models:
+        physical = [] if physics is not None else None
         parts, transforms, counts = load_kn5(model.path, geometry, textured=geometry,
-                                              texture_dir=texture_dir, material_overrides=overrides)
+                                              texture_dir=texture_dir, material_overrides=overrides,
+                                              physics_meshes=physical)
         if any(model.position) or any(model.rotation):
             transform = model.transform()
             parts = [(part[0] @ transform[:3, :3] + transform[3, :3], *part[1:]) for part in parts]
             transforms = {name: matrix @ transform for name, matrix in transforms.items()}
+            if physical:
+                physical = [(name, xyz @ transform[:3, :3] + transform[3, :3], faces)
+                            for name, xyz, faces in physical]
+        if physical:
+            physics.extend(physical)
         for name, matrix in transforms.items():
             nodes.setdefault(name, matrix)
         meshes.extend(parts)
@@ -168,6 +176,8 @@ def _select_start(starts, spawn):
 
 class Track:
     def __init__(self, track_dir=None, geometry=False, spawn=None):
+        self.surface = None
+        self._height_query = None
         if track_dir is None:
             # Synthetic geometry defined analytically, independent of supplied tracks.
             t = np.arange(192) * (2 * np.pi / 192)
@@ -184,8 +194,18 @@ class Track:
         models = track_models(self.root)
         self.model_paths = tuple(m.path for m in models)
         self.model_path = self.model_paths[0]
+        materials = {}
+        for section, fields in sections(self.root / "data/surfaces.ini"):
+            if section.startswith("SURFACE_") and fields.get("KEY") and "FRICTION" in fields:
+                grip = float(fields["FRICTION"])
+                if not math.isfinite(grip) or grip < 0:
+                    raise ValueError(f"Invalid friction for {section}")
+                materials[fields["KEY"].strip().upper()] = grip
+        physical = [] if materials else None
         self.render_mesh, nodes, self.mesh_info = _load_scene(
-            models, geometry, self.root / "texture", replacements(self.root / "extension/ext_config.ini"))
+            models, geometry, self.root / "texture", replacements(self.root / "extension/ext_config.ini"), physical)
+        if physical:
+            self.surface = RoadSurface(physical, materials)
         with (self.root / "ai/fast_lane.ai").open("rb") as f:
             version, n, _, _ = struct.unpack("<4i", read_ai_bytes(f, 16))
             if version != 7 or not 3 <= n <= 100000:
@@ -242,10 +262,44 @@ class Track:
         self.center = list(map(tuple, self._line))
         self.left = list(map(tuple, self._line + normal * widths[:, :1]))
         self.right = list(map(tuple, self._line - normal * widths[:, 1:2]))
-        self._ground = float(np.median(line[:, 1]))
+        self._elevation = line[:, 1].copy()
+
+    def road_at(self, x, z):
+        j = self.segment
+        if j is None:
+            j = int(np.argmin((self._line[:, 0]-x)**2 + (self._line[:, 1]-z)**2))
+        unit = self._unit[j]
+        distance = (x-self._line[j,0])*unit[0] + (z-self._line[j,1])*unit[1]
+        slope = (self._elevation[(j+1) % len(self._line)] - self._elevation[j]) / self._length[j]
+        height = self._elevation[j] + min(self._length[j], max(0.,distance))*slope
+        if self.surface is not None:
+            contact = self.surface.sample(x, z, height)
+            if contact is not None:
+                return contact
+        return float(height), 1., float(slope*unit[0]), float(slope*unit[1])
 
     def height_at(self, x, z):
-        return self._ground
+        key = (x, z, self.segment)
+        if key != self._height_query:
+            self._height_query = key
+            self._height_value = self.road_at(x,z)[0]
+        return self._height_value
+
+    def wheel_contacts(self, state, params):
+        sn, cs = math.sin(state.heading), math.cos(state.heading)
+        grips, heights, normals, dx, dz = [], [], [], 0., 0.
+        for track, forward in ((params.front_track_m, params.wheelbase_m*(1-params.front_weight_fraction)),
+                               (params.rear_track_m, -params.wheelbase_m*params.front_weight_fraction)):
+            for left in (track/2, -track/2):
+                height, grip, sx, sz = self.road_at(state.x + sn*forward + cs*left,
+                                                     state.z + cs*forward - sn*left)
+                grips.append(grip)
+                heights.append(height)
+                norm = math.sqrt(1 + sx*sx + sz*sz)
+                normals.append((-sx/norm, 1/norm, -sz/norm))
+                dx += sx/4
+                dz += sz/4
+        return tuple(grips), (dx*sn + dz*cs, dx*cs - dz*sn), tuple(heights), tuple(normals)
 
     def progress(self, x, z):
         n = len(self._line)

@@ -46,3 +46,11 @@
 !/test_app_library.py
 !/test_lap_timing.py
 !/test_track_rules.py
+!/ac_parameters.py
+!/tyre_model.py
+!/road_surface.py
+!/test_ac_parameters.py
+!/test_tyre_model.py
+!/test_road_surface.py
+!/driveline.py
+!/test_driveline.py

@@ -2,16 +2,71 @@
 
 import ctypes
 import math
+import struct
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import numpy as np
 
-from kn5 import cockpit_glazing
-from native_view import View, cockpit_pose
+from kn5 import cockpit_glazing, load_kn5, moving_part
+from native_view import View, cockpit_pose, Geometry
+
+
+class PartAnimationTests(unittest.TestCase):
+    def test_invisible_physics_mesh_read_in_headless_mode(self):
+        def string(value):
+            data = value.encode()
+            return struct.pack("<I", len(data)) + data
+        transform = np.eye(4, dtype="<f4")
+        transform[3, :3] = [7, 8, 9]
+        root = struct.pack("<I", 1) + string("frame") + struct.pack("<IB", 1, 1) + transform.tobytes()
+        positions = np.zeros((3, 11), dtype="<f4")
+        positions[:, :3] = [[0, 0, 0], [0, 0, 1], [1, 0, 0]]
+        mesh = (struct.pack("<I", 2) + string("1ROAD") + struct.pack("<IBBBBI", 0, 1, 0, 0, 0, 3)
+                + positions.tobytes() + struct.pack("<I3H", 3, 0, 1, 2) + bytes(33))
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "course.kn5"
+            path.write_bytes(b"sc6969" + struct.pack("<III", 5, 0, 0) + root + mesh)
+            for render in (True, False):
+                physics = []
+                visible, _, _ = load_kn5(path, geometry=render, physics_meshes=physics)
+                self.assertEqual(visible, [])
+                (name, vertices, faces), = physics
+                self.assertEqual(name, "1ROAD")
+                np.testing.assert_array_equal(vertices, positions[:, :3] + [7, 8, 9])
+                np.testing.assert_array_equal(faces, [[0, 1, 2]])
+
+    def test_animated_and_body_meshes_keep_separate_draw_transforms(self):
+        transform = np.eye(4)
+        transform[3, :3] = [1., 2., 3.]
+        wheel = moving_part("WHEEL_LF", transform, None)
+        self.assertIs(moving_part("spokes", np.eye(4), wheel), wheel)
+        self.assertIs(moving_part("HUB_LF", np.eye(4), wheel), wheel)
+        upright = moving_part("SUSP_RF", transform, None)
+        disc = moving_part("DISC_RF", transform, upright)
+        self.assertEqual(disc.kind, "wheel")
+        transform[2, :3] = [0., -.6, .8]
+        handwheel = moving_part("STEER_HR", transform, None)
+        self.assertIsNone(moving_part("chassis", transform, None))
+
+        gl = Mock()
+        model = Geometry.__new__(Geometry)
+        model.gl, model.ids = gl, (1, 2, 3, 4)
+        model.groups = [(0, False, None, False, part, 3, offset * 12)
+                        for offset, part in enumerate((None, wheel, upright, handwheel))]
+        state = SimpleNamespace(steering_angle_deg=-40., wheel_steer_rad=(.10, .08, 0., 0.),
+                                wheel_rotation_rad=(2., 3., 4., 5.))
+        model.draw(cockpit=True, state=state)
+        self.assertEqual(gl.DrawElements.call_count, 4)
+        self.assertEqual(gl.PushMatrix.call_count, 3)
+        self.assertEqual(gl.PopMatrix.call_count, 3)
+        self.assertEqual(gl.Rotatef.call_args_list, [
+            call(math.degrees(.10), 0, 1, 0), call(math.degrees(2.), 1., 0., 0.),
+            call(math.degrees(.08), 0, 1, 0), call(40., 0., -.6, .8)])
+        self.assertEqual(gl.Translatef.call_args_list, [call(1., 2., 3.), call(-1., -2., -3.)] * 3)
 
 
 class ViewOrientationTests(unittest.TestCase):
@@ -62,6 +117,23 @@ class ViewOrientationTests(unittest.TestCase):
         np.testing.assert_allclose(actual_eye, expected, atol=2e-6)
         self.assertAlmostEqual(self.matrix[2, 1], math.sin(math.radians(4)), places=6)
         self.assertEqual(self.view.gl.Frustum.call_args.args[-2], .03)
+
+    def test_banked_road_contacts_and_seat_share_one_tangent_plane(self):
+        _, _, flat = self.view.projection(800, 600, "cockpit", self.pose)
+        seat_view = self.matrix @ flat
+        self.pose.road_gradient = grade, crossfall = .16, -.12
+        _, ground, banked = self.view.projection(800, 600, "cockpit", self.pose)
+        np.testing.assert_allclose(self.matrix @ banked, seat_view, atol=3e-6)
+        self.assertAlmostEqual(np.linalg.det(banked[:3, :3]), 1.)
+        sn, cs = math.sin(self.pose.heading), math.cos(self.pose.heading)
+        for left in (-.8, .8):
+            for ahead in (-1.3, 1.3):
+                x, y, z, _ = banked @ [left, self.view.car.min_y, ahead, 1]
+                dx, dz = x - self.pose.x, z - self.pose.z
+                surface = ground + grade*(dx*sn + dz*cs) + crossfall*(dx*cs - dz*sn)
+                self.assertAlmostEqual((y - surface) / math.sqrt(1 + grade**2 + crossfall**2), .015)
+        self.view.projection(800, 600, "chase", self.pose)
+        self.assertAlmostEqual(self.matrix[0, 1], 0.)  # Chase horizon stays level in bank.
 
     def test_packed_car_or_invalid_eyes_use_mesh_bounds(self):
         vertices = np.array([[-1, -.2, -2], [1, 1.3, 2]])

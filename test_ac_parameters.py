@@ -1,0 +1,162 @@
+"""Asset-free fixtures for AC hardpoints, mass budgets, tyre tables and aerodynamics."""
+
+import json
+import math
+import tempfile
+import unittest
+from pathlib import Path
+
+from ac_parameters import linkage_curve, lut, map_value, sample
+from garage_setup import vehicle_configuration
+
+
+class AcParameterTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.data = self.root / "data"
+        self.data.mkdir()
+
+    def write(self, name, text):
+        (self.data / name).write_text(text)
+
+    def test_tie_rod_respects_length_and_mirroring(self):
+        controls = {
+            "STEER_LOCK": "30",
+            "STEER_RATIO": "1",
+            "LINEAR_STEER_ROD_RATIO": ".001",
+        }
+        dwb = {
+            "WBTYRE_TOP": "0,.2,0",
+            "WBTYRE_BOTTOM": "0,-.2,0",
+            "WBTYRE_STEER": "0,0,.1",
+            "WBCAR_STEER": ".4,0,.1",
+        }
+        cosmic = {
+            "TYPE": "COSMIC",
+            "DJ2_KP": "1",
+            "DJ2_BODY_B": "HUB_L",
+            "DJ2_POS_B": "0,.2,0",
+            "DJ8_KP": "0",
+            "DJ8_BODY_A": "HUB_L",
+            "DJ8_POS_A": "0,-.2,0",
+            "STEER_JOINT_0_BODY_B": "HUB_L",
+            "STEER_JOINT_0_POS_A": ".4,0,.1",
+            "STEER_JOINT_0_POS_B": "0,0,.1",
+        }
+        result = linkage_curve(controls, dwb)
+        self.assertEqual(result, linkage_curve(controls, cosmic))
+        self.assertAlmostEqual(
+            result["steering_ratio"], math.radians(1) / 0.01, places=4
+        )
+        curve = result["steering_curve"]
+        self.assertEqual(curve[len(curve) // 2], (0.0, 0.0, 0.0))
+        for i, (handwheel, left, right) in enumerate(curve):
+            self.assertAlmostEqual(left, -curve[-i - 1][2])
+            # Rotation about the vertical kingpin must preserve the tie-rod length.
+            length = math.hypot(
+                0.1 * math.sin(right) - (0.4 + 0.001 * handwheel),
+                0.1 * math.cos(right) - 0.1,
+            )
+            self.assertAlmostEqual(length, 0.4, places=7)
+        self.assertEqual(linkage_curve(controls, {}), {})
+
+    def test_mass_centre_inertia_and_brakes_use_distinct_mass_elements(self):
+        self.write(
+            "car.ini",
+            "[BASIC]\nTOTALMASS=480\nINERTIA=2,1,3\n"
+            "[_EXTENSION_DRIVER]\nMASS=-20\nNEGATIVE_MASS=1",
+        )
+        self.write(
+            "suspensions.ini",
+            "[BASIC]\nWHEELBASE=2\nCG_LOCATION=.5\n"
+            "[FRONT]\nTYPE=COSMIC\nTRACK=2\nBASEY=0\nHUB_MASS=10\n"
+            "BODY_0_MASS=50\nBODY_0_CARPOS=0,.1,.4\nBODY_0_INERTIA=0,0,0\n"
+            "[REAR]\nTRACK=2\nBASEY=0\nHUB_MASS=10",
+        )
+        self.write("brakes.ini", "[DATA]\nMAX_TORQUE=100\nFRONT_SHARE=.6")
+        self.write("tyres.ini", "[FRONT]\nRADIUS=.25\n[REAR]\nRADIUS=.25")
+        model = vehicle_configuration(self.root)
+        self.assertAlmostEqual(model["mass_kg"], 500)
+        self.assertAlmostEqual(model["cg_height_m"], 0.26)
+        self.assertAlmostEqual(model["front_weight_fraction"], 0.52)
+        self.assertAlmostEqual(model["brake_force_n"], 800)
+        main_iy = 410 * 13 / 12
+        self.assertAlmostEqual(
+            model["yaw_inertia_kgm2"], main_iy + 40 * 2 + 50 * 0.4**2 - 500 * 0.04**2
+        )
+        self.assertEqual(vehicle_configuration(self.root, model), model)
+
+    def test_default_compound_tables_and_overrides(self):
+        self.write(
+            "tyres.ini",
+            "[COMPOUND_DEFAULT]\nINDEX=1\n[FRONT]\nRADIUS=.24\n"
+            "[FRONT_1]\nRADIUS=.28\nDX_REF=1.2\nDX_CURVE=long.lut\n"
+            "DY_CURVE=(0=1.7|800=1.3)\n[THERMAL_FRONT_1]\nPERFORMANCE_CURVE=temp.lut",
+        )
+        self.write("long.lut", "0|2\n1000|1.6 ; test\n")
+        self.write("temp.lut", "10|.8\n60|1\n")
+        model = vehicle_configuration(self.root)
+        self.assertEqual(model["front_wheel_radius_m"], 0.28)
+        self.assertAlmostEqual(sample(model["front_tyre_curve_x"], 500), 1.8)
+        self.assertAlmostEqual(sample(model["front_tyre_curve_y"], 400), 1.5)
+        self.assertAlmostEqual(sample(model["front_tyre_temp_curve"], 35), 0.9)
+        override = vehicle_configuration(self.root, {"front_tyre_mu_x": 1.15})
+        self.assertNotIn("front_tyre_curve_x", override)
+        self.assertEqual(override["front_tyre_mu_x"], 1.15)
+        outside = self.root / "other"
+        outside.write_text("0|7\n")
+        self.assertEqual(lut(self.data, "../other"), [])
+        self.assertEqual(
+            vehicle_configuration(self.root, json.loads(json.dumps(model)))[
+                "front_tyre_mu_x"
+            ],
+            1.2,
+        )
+
+    def test_pressure_speed_sensitivity_and_awd_percentage(self):
+        self.write(
+            "tyres.ini",
+            "[FRONT]\nPRESSURE_STATIC=22\nPRESSURE_IDEAL=25\n"
+            "PRESSURE_D_GAIN=.012\nSPEED_SENSITIVITY=.002\n",
+        )
+        for share in (".35", "35"):
+            self.write(
+                "drivetrain.ini", "[TRACTION]\nTYPE=AWD\n[AWD]\nFRONT_SHARE=" + share
+            )
+            model = vehicle_configuration(self.root)
+            self.assertAlmostEqual(model["drive_front_fraction"], 0.35)
+            self.assertEqual(model["front_tyre_cold_pressure_psi"], 22.0)
+            self.assertEqual(model["front_tyre_ideal_pressure_psi"], 25.0)
+            self.assertEqual(model["front_tyre_pressure_loss_per_psi"], 0.012)
+            self.assertEqual(model["front_tyre_speed_sensitivity_s_per_m"], 0.002)
+
+    def test_wing_and_two_dimensional_map(self):
+        self.write("car.ini", "[RIDE]\nPICKUP_FRONT_HEIGHT=-.1\nPICKUP_REAR_HEIGHT=-.1")
+        self.write(
+            "suspensions.ini",
+            "[BASIC]\nWHEELBASE=2\nCG_LOCATION=.5\n"
+            "[FRONT]\nBASEY=0\nTRACK=2\n[REAR]\nBASEY=0\nTRACK=2",
+        )
+        self.write("tyres.ini", "[FRONT]\nRADIUS=.3\n[REAR]\nRADIUS=.3")
+        self.write(
+            "aero.ini",
+            "[WING_0]\nCHORD=2\nSPAN=1\nCL_GAIN=.5\nPOSITION=0,0,.5\n"
+            "LUT_AOA_CL=(0=1|10=2)\nLUT_AOA_CD=(0=.2|10=.4)\nANGLE=5",
+        )
+        wing = vehicle_configuration(self.root)
+        self.assertAlmostEqual(wing["drag_area_m2"], 0.6)
+        self.assertAlmostEqual(wing["front_lift_area_m2"], 1.125)
+        self.write(
+            "aero.ini",
+            "[WING_0]\n[MAP_0]\nMAP_CL_RH=map.lut\nMAP_CD_RH=map.lut\n"
+            "MAP_BALANCE_RH=balance.lut\nCD_MULT=.5\nMAP_SPEED_CL=(0=0|90=1)",
+        )
+        self.write("map.lut", ".1 .3\n.1 2 4\n.3 6 8")
+        self.write("balance.lut", ".1 .3\n.1 .4 .4\n.3 .4 .4")
+        self.assertAlmostEqual(map_value(self.data, "map.lut", 0.2, 0.2), 5.0)
+        mapped = vehicle_configuration(self.root)
+        self.assertAlmostEqual(mapped["aero_speed_curve"][0][2], 0.0)
+        self.assertAlmostEqual(mapped["aero_speed_curve"][-1][2], 2.0)
+        self.assertAlmostEqual(mapped["aero_speed_curve"][-1][3], 3.0)
+        override = vehicle_configuration(self.root, {"drag_area_m2": 0.4})
+        self.assertTrue(all(row[1] == 0.4 for row in override["aero_speed_curve"]))

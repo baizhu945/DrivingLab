@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 import tempfile
 
+from ac_parameters import aero_data, axle_data, linkage_curve, mass_properties, scalar
 from vehicle import Parameters
 
 
@@ -29,14 +30,6 @@ def read_ini(path):
     return result
 
 
-def number(section, key):
-    try:
-        value = float(section[key])
-        return value if math.isfinite(value) else None
-    except (KeyError, ValueError, TypeError):
-        return None
-
-
 def vehicle_configuration(car_dir, config=None):
     """Read supported fields from an unpacked vehicle. Explicit JSON fields take precedence."""
     if isinstance(config, (str, Path)):
@@ -47,37 +40,69 @@ def vehicle_configuration(car_dir, config=None):
         return dict(explicit)
     data = Path(car_dir) / "data"
     car = read_ini(data / "car.ini")
-    suspension = read_ini(data / "suspensions.ini").get("BASIC", {})
+    suspensions = read_ini(data / "suspensions.ini")
+    suspension = suspensions.get("BASIC", {})
+    tyres = read_ini(data / "tyres.ini")
     brakes = read_ini(data / "brakes.ini").get("DATA", {})
     transmission = read_ini(data / "drivetrain.ini")
     model = {}
     for key, value, low, high in (
-        ("mass_kg", number(car.get("BASIC", {}), "TOTALMASS"), 0, math.inf),
-        ("wheelbase_m", number(suspension, "WHEELBASE"), 0, math.inf),
-        ("front_weight_fraction", number(suspension, "CG_LOCATION"), 0, 1),
+        ("mass_kg", scalar(car.get("BASIC", {}), "TOTALMASS"), 0, math.inf),
+        ("wheelbase_m", scalar(suspension, "WHEELBASE"), 0, math.inf),
+        ("front_weight_fraction", scalar(suspension, "CG_LOCATION"), 0, 1),
     ):
         if value is not None and low < value < high:
             model[key] = value
-    bias = number(brakes, "FRONT_SHARE")
+    bias = scalar(brakes, "FRONT_SHARE")
     if bias is not None and 0 <= bias <= 1:
         model["brake_front_fraction"] = bias
     drive_type = transmission.get("TRACTION", {}).get("TYPE", "").upper()
     if drive_type in ("FWD", "RWD"):
         model["drive_front_fraction"] = float(drive_type == "FWD")
     elif drive_type == "AWD":
-        front = number(transmission.get("AWD", {}), "FRONT_SHARE")
-        if front is not None and 0 <= front <= 1:
-            model["drive_front_fraction"] = front
+        front = scalar(transmission.get("AWD", {}), "FRONT_SHARE")
+        if front is not None and 0 <= front <= 100:
+            model["drive_front_fraction"] = front / 100 if front > 1 else front
+    axle_data(model, data, tyres, suspensions)
+    mass_properties(model, car, suspensions)
+    aero_data(model, data, read_ini(data / "aero.ini"), car, suspensions)
+    max_torque = scalar(brakes, "MAX_TORQUE")
+    if max_torque is not None and max_torque >= 0:
+        merged = model | explicit
+        front = float(merged.get("front_wheel_radius_m", Parameters.front_wheel_radius_m))
+        rear = float(merged.get("rear_wheel_radius_m", Parameters.rear_wheel_radius_m))
+        share = float(merged.get("brake_front_fraction", Parameters.brake_front_fraction))
+        # AC assigns MAX_TORQUE * axle share to each of the two wheels.
+        model["brake_force_n"] = 2 * max_torque * (share/front + (1-share)/rear)
     controls = car.get("CONTROLS", {})
-    lock = number(controls, "STEER_LOCK")
-    ratio = number(controls, "STEER_RATIO")
-    if lock is not None and ratio is not None:
-        lock = float(explicit.get("steering_lock_deg", lock))
-        ratio = float(explicit.get("steering_ratio", ratio))
-        # Some mods use a separate steering linkage. Only directly representable
-        # angle/ratio pairs can be applied to the bicycle model.
-        if ratio > 0 and 0 < lock / ratio < 80:
-            model.update(steering_lock_deg=lock, steering_ratio=ratio)
+    lock = scalar(controls, "STEER_LOCK")
+    ratio = scalar(controls, "STEER_RATIO")
+    if lock is not None and lock > 0:
+        model["steering_lock_deg"] = lock
+    if ratio and ratio > 0 and lock and 0 < lock / ratio < 80:
+        model["steering_ratio"] = ratio
+    if not any(key in explicit for key in ("steering_lock_deg", "steering_ratio", "steering_curve")):
+        model.update(linkage_curve(controls, suspensions.get("FRONT", {})))
+    # A rack-only mod may expose a placeholder ratio even with missing hardpoints.
+    if ("steering_ratio" not in model and "steering_ratio" not in explicit
+            and model.get("steering_lock_deg", 0) / Parameters.steering_ratio >= 80):
+        model.pop("steering_lock_deg", None)
+    # Tabulated source data usually takes priority over scalar defaults. A
+    # scalar explicitly selected in vehicle.json overrides the imported table.
+    for axle in ("front", "rear"):
+        if "cornering_stiffness_" + axle + "_n_per_rad" in explicit:
+            model.pop(axle + "_tyre_peak_angle_deg", None)
+        for axis in ("x", "y"):
+            mu = f"{axle}_tyre_mu_{axis}"
+            if "friction_coefficient" in explicit or mu in explicit:
+                model.pop(f"{axle}_tyre_curve_{axis}", None)
+            if "friction_coefficient" in explicit:
+                model.pop(mu, None)
+    if model.get("aero_speed_curve") and "aero_speed_curve" not in explicit:
+        fields = ("drag_area_m2", "front_lift_area_m2", "rear_lift_area_m2")
+        model["aero_speed_curve"] = [
+            (row[0], *(float(explicit.get(key, value)) for key, value in zip(fields, row[1:])))
+            for row in model["aero_speed_curve"]]
     model.update(explicit)
     Parameters.from_config(model)
     return model
@@ -114,7 +139,7 @@ def adjustments(car_dir, model):
         ("BRAKE_POWER_MULT", "制动力倍率", 100.),
     ):
         section = definitions.get(key, {})
-        low, high, step = (number(section, k) for k in ("MIN", "MAX", "STEP"))
+        low, high, step = (scalar(section, k) for k in ("MIN", "MAX", "STEP"))
         if None in (low, high, step) or not (0 <= low < high and 0 < step <= high - low):
             continue
         if key == "FRONT_BIAS" and high > 100:
