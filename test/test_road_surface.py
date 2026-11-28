@@ -46,3 +46,53 @@ class RoadSurfaceTest(unittest.TestCase):
         state.x = 40.
         *_, sounds = track.wheel_contacts(state, Parameters(), with_sound=True)
         self.assertEqual(sounds, (('', 1.),)*4)
+
+    def test_surface_label_and_noise_obey_authored_material(self):
+        from driving_lab.tracks.surface_profile import SurfaceProfile
+        bumps = SurfaceProfile.from_fields(dict(SIN_HEIGHT=".02", SIN_LENGTH="2", DIRT_ADDITIVE="1",
+                                                _EXT_PERLIN_OCTAVES="1"))
+        self.assertIsNotNone(bumps)
+        t = Track()
+        t.surface = RoadSurface(
+            [slab('1GROUND', -4, 4, 0), slab('1EDGE', .5, 1.5, .04)],
+            {'GROUND': .8, 'EDGE': .9}, {'EDGE': ('kerb', 1.2)}, {'GROUND': 6, 'EDGE': 2}, {'GROUND': bumps})
+        hit = t.surface.sample_details(.125,.625,0.)
+        self.assertAlmostEqual(hit.height, .02*(1-.33451236), places=8)
+        self.assertEqual((hit.geometric_height, hit.slope_x, hit.slope_z), (0., 0., 0.))
+        # The physically upper strip keeps its own label, normal, and elevation.
+        hits = t.wheel_contacts(SimpleNamespace(x=0,z=0,heading=0),Parameters(),
+                                with_sound=True,with_materials=True)
+        self.assertEqual(hits[-2:], (('EDGE','GROUND','EDGE','GROUND'), (2,6,2,6)))
+        self.assertEqual(hits[2][0], .04)
+        self.assertEqual(hits[4][0], ('kerb', 1.2))
+
+    def test_roughness_switches_and_csp_octaves(self):
+        from driving_lab.tracks.surface_profile import SurfaceProfile
+        values = dict(SIN_HEIGHT=".015", SIN_LENGTH=2, DIRT_ADDITIVE=0)
+        self.assertIsNone(SurfaceProfile.from_fields(values))
+        self.assertIsNone(SurfaceProfile.from_fields(dict(values, DIRT_ADDITIVE=.5), perlin_enabled=False))
+        profile = SurfaceProfile.from_fields(dict(values, _EXT_PERLIN_NOISE=1, _EXT_PERLIN_OCTAVES=4),
+                                             perlin_enabled=False)
+        self.assertIsNotNone(profile)
+        self.assertIsNone(SurfaceProfile.from_fields(dict(values, DIRT_ADDITIVE=1, _EXT_PERLIN_NOISE=0)))
+        self.assertIsNone(SurfaceProfile.from_fields(dict(values, _EXT_PERLIN_NOISE=1, SIN_LENGTH="nan")))
+        self.assertIsNone(SurfaceProfile.from_fields(dict(values, _EXT_PERLIN_NOISE=1, _EXT_PERLIN_OCTAVES=11)))
+        self.assertAlmostEqual(profile.elevation(-3.58,1.22), .015*(1 + (0.53510560)), places=8)
+
+    def test_support_plane_crosses_a_shallow_step_without_tilting_to_its_face(self):
+        track = Track()
+        track.surface = RoadSurface([slab('1LOW',-5,0,0),slab('1HIGH',0,5,.075)],
+                                    {'LOW':1., 'HIGH':1.})
+        params = Parameters(front_track_m=1.5, rear_track_m=1.5)
+        _, gradient, heights, normals = track.wheel_contacts(SimpleNamespace(x=0.,z=0.,heading=0.),params)
+        np.testing.assert_allclose(heights,(.075,0,.075,0))
+        np.testing.assert_allclose(gradient,(0.,.05))
+        np.testing.assert_allclose(normals,[(0,1,0)]*4)
+
+    def test_wheels_straddling_short_ai_segments_sample_a_continuous_grade(self):
+        track = Track()
+        line = [(0., .1*z, z) for z in np.arange(0.,10.,.25)] + [(8., 0., 12.), (8.,0.,0.)]
+        track._set_line(np.array(line), np.full((len(line),2), 1.))
+        track.progress(0.,4.4)
+        _, gradient, _, _ = track.wheel_contacts(SimpleNamespace(x=0.,z=4.4,heading=0.), Parameters())
+        np.testing.assert_allclose(gradient, (.1,0.), atol=1e-8)

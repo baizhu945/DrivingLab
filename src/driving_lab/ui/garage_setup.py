@@ -7,7 +7,7 @@ import math
 from pathlib import Path
 import tempfile
 
-from driving_lab.physics.ac_parameters import aero_data, axle_data, linkage_curve, mass_properties, scalar
+from driving_lab.physics.ac_parameters import aero_data, axle_data, linkage_curve, mass_properties, scalar, suspension_data
 from driving_lab.physics.vehicle import Parameters
 
 
@@ -65,6 +65,7 @@ def vehicle_configuration(car_dir, config=None):
             model["drive_front_fraction"] = front / 100 if front > 1 else front
     axle_data(model, data, tyres, suspensions)
     mass_properties(model, car, suspensions)
+    suspension_data(model, data, suspensions, tyres, read_ini(data/"dampers.ini"), read_ini(data/"setup.ini"), car)
     aero_data(model, data, read_ini(data / "aero.ini"), car, suspensions)
     max_torque = scalar(brakes, "MAX_TORQUE")
     if max_torque is not None and max_torque >= 0:

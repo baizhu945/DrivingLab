@@ -12,6 +12,7 @@ from pathlib import Path
 from collections.abc import Mapping
 from typing import Any
 
+from driving_lab.physics.suspension import AxleSuspension, SuspensionDynamics
 from driving_lab.physics.tyre_model import AxleTyre, sample, wheel_angles
 
 GRAVITY = 9.80665
@@ -110,6 +111,10 @@ class Parameters:
     cg_offset_up_m: float = 0.
     cg_offset_forward_m: float = 0.
     yaw_inertia_kgm2: float = 1500.0
+    pitch_inertia_kgm2: float = 0.
+    roll_inertia_kgm2: float = 0.
+    front_suspension: AxleSuspension | None = None
+    rear_suspension: AxleSuspension | None = None
     cornering_stiffness_front_n_per_rad: float = 50000.0
     cornering_stiffness_rear_n_per_rad: float = 50000.0
     friction_coefficient: float = 1.0
@@ -252,7 +257,9 @@ class Parameters:
                 raise ValueError("Unknown generic parameter(s): " + ", ".join(sorted(unknown)))
             values = {}
             for key, value in config.items():
-                if key == "aero_yaw_maps":
+                if key in ("front_suspension","rear_suspension"):
+                    values[key] = None if value is None else AxleSuspension.from_config(value)
+                elif key == "aero_yaw_maps":
                     if not isinstance(value, (list, tuple)):
                         raise ValueError("Expected a list of wind yaw maps")
                     values[key] = tuple(AeroYawMap.from_config(spec) for spec in value)
@@ -273,7 +280,7 @@ class Parameters:
 
     def validate(self) -> None:
         for key, value in asdict(self).items():
-            if key in ("aero_fins", "aero_yaw_maps"):
+            if key in ("aero_fins", "aero_yaw_maps", "front_suspension", "rear_suspension"):
                 continue  # Nested aerodynamic configurations were checked on input.
             if isinstance(value, tuple):
                 columns = {"steering_curve": 3, "steering_camber_curve": 3, "aero_speed_curve": 4}.get(key, 2)
@@ -301,7 +308,7 @@ class Parameters:
         for key in ("brake_front_fraction", "drive_front_fraction", "heat_loss_fraction"):
             if not 0 <= getattr(self, key) <= 1:
                 raise ValueError(f"{key} must be in [0, 1]")
-        for key in ("cg_height_m", "friction_coefficient", "drive_force_n",
+        for key in ("cg_height_m", "pitch_inertia_kgm2", "roll_inertia_kgm2", "friction_coefficient", "drive_force_n",
                     "brake_force_n", "drag_area_m2", "rolling_resistance_coefficient",
                     "cooling_rate_per_s", "road_heat_transfer_per_s"):
             if getattr(self, key) < 0:
@@ -364,6 +371,11 @@ class Vehicle:
                                                ("rear", 1-p.front_weight_fraction)))
         self.air_density = AIR_DENSITY
         self.wind_world_mps = (0., 0.)
+        self.suspension = None
+        if (p.front_suspension and p.rear_suspension and min(
+                p.front_tyre_rate_n_per_m,p.rear_tyre_rate_n_per_m)>0):
+            self.suspension = SuspensionDynamics(p)
+        self.road_heights = None
         self.track_grip = 1.0
         self.ambient_temperature_c = 20.0
         self.road_temperature_c = 25.0
@@ -374,7 +386,7 @@ class Vehicle:
             "parameter_origin": "nominal defaults or supplied vehicle data",
             "asset_dependencies": [],
             "limitations": [
-                "Axle load transfer is quasi-static. Body heave and individual suspension travel are not modeled.",
+                "Vertical dynamics require wheel/tyre spring data; unsupported cars use quasi-static wheel loads.",
                 "Contact-patch forces use an approximate combined-slip law. Unspecified wheel inertia uses ideal rolling.",
                 "Effective tread and carcass temperatures approximate heating. Lateral temperature bands and wear are not modeled.",
             ],
@@ -397,6 +409,9 @@ class Vehicle:
         self.x, self.z, self.heading = float(x), float(z), float(heading)
         self.time_s = self.u = self.v = self.yaw_rate = 0.0
         self.ax = self.ay = 0.0
+        if self.suspension:
+            self.suspension.ready = False
+        self.road_heights = None
         self.surface_grip = (1.,) * 4
         self.road_gradient = (0., 0.)
         self.temperature_c = float(self.blankets_temperature_c)
@@ -443,7 +458,21 @@ class Vehicle:
         return wheel_angles(self.parameters, clamp(steer_deg, -self.steer_lock, self.steer_lock),
                             self.tracks[0])
 
-    def _integrate(self, h, steer_basis, drive_forces, brake, radii, tracks):
+    def set_road_heights(self, heights):
+        """Next tick's four wheel-contact world heights in FL, FR, RL, RR order."""
+        if self.suspension is None:
+            return {}
+        if len(heights)!=4 or not all(map(math.isfinite,heights)):
+            raise ValueError("Expected four finite road heights")
+        self.road_heights = tuple(map(float,heights))
+        if not self.suspension.ready:
+            self.suspension.set_pressure(self.wheel_pressure_psi)
+            self.suspension.initialize(self.road_heights)
+            self.wheel_load_n = self.suspension.loads
+            return self.suspension.snapshot()
+        return {}
+
+    def _integrate(self, h, steer_basis, drive_forces, brake, radii, tracks, road=None):
         p = self.parameters
         speed = math.hypot(self.u, self.v)
         wind_x, wind_z = self.wind_world_mps
@@ -479,6 +508,8 @@ class Vehicle:
         left_front = clamp(front_load/2 - roll_transfer*front_roll/tracks[0], 0., front_load)
         left_rear = clamp(rear_load/2 - roll_transfer*(1-front_roll)/tracks[1], 0., rear_load)
         self.wheel_load_n = (left_front, front_load-left_front, left_rear, rear_load-left_rear)
+        if road is not None:
+            self.wheel_load_n = self.suspension.step(h, road, self.wheel_load_n)
         contact_x, contact_y = [], []
         for i, ((sa, ca), radius, drive, load) in enumerate(zip(steer_basis, radii, drive_forces, self.wheel_load_n)):
             axle = i//2
@@ -584,7 +615,7 @@ class Vehicle:
 
     def step(self, steer_deg: float, throttle: float, brake: float,
              gear: int = 1, enabled: bool = True, *, wheel_torques=None,
-             wheel_radii=None, wheel_tracks=None) -> dict[str, Any]:
+             wheel_radii=None, wheel_tracks=None, floor_contact=None) -> dict[str, Any]:
         if not all(math.isfinite(float(v)) for v in (steer_deg, throttle, brake)):
             raise ValueError("Controls must be finite")
         if gear not in (-1, 0, 1):
@@ -613,8 +644,23 @@ class Vehicle:
         self.wheel_steer_rad = wheel_angles(self.parameters, steer, tracks[0])
         steer_basis = tuple((math.sin(angle), math.cos(angle)) for angle in self.wheel_steer_rad)
         substeps = max(1, math.ceil(self.dt / .002))
-        for _ in range(substeps):
-            self._integrate(self.dt/substeps, steer_basis, drive_forces, stop, radii, tracks)
+        h = self.dt/substeps
+        road = None
+        if self.road_heights is not None:
+            self.suspension.set_pressure(self.wheel_pressure_psi)
+            start = self.suspension.road
+            initial_dz = self.suspension.body_vertical_velocity_mps
+        self.ground_hit = None
+        for j in range(1,substeps+1):
+            if self.road_heights is not None:
+                road = tuple(a+(b-a)*j/substeps for a,b in zip(start,self.road_heights))
+            self._integrate(h, steer_basis, drive_forces, stop, radii, tracks, road)
+            if floor_contact is not None:
+                impact = floor_contact(self)
+                if impact is not None:
+                    self.ground_hit = max(self.ground_hit or 0., impact)
+        if road is not None:
+            self.suspension.vertical_acceleration = (self.suspension.body_vertical_velocity_mps-initial_dz)/self.dt
         self.time_s += self.dt
         return self.snapshot()
 
@@ -663,6 +709,8 @@ class Vehicle:
             "track_grip": self.track_grip,
             "surface_grip": self.surface_grip, "road_gradient": self.road_gradient,
             "telemetry": {},
+            **(self.suspension.snapshot() if self.suspension and self.suspension.ready else
+               {"suspension_active": False}),
         }
 
 

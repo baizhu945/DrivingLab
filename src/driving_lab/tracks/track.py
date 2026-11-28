@@ -10,8 +10,11 @@ from pathlib import Path, PureWindowsPath
 import numpy as np
 
 from driving_lab.content.kn5 import load_kn5
+from driving_lab.platform_paths import ac_steam_content
+from driving_lab.session_conditions import ac_config_file
 from driving_lab.content.csp_config import replacements, sections
 from driving_lab.tracks.road_surface import RoadSurface
+from driving_lab.tracks.surface_profile import SurfaceProfile
 from driving_lab.tracks.track_collision import TrackObstacles
 
 
@@ -180,8 +183,23 @@ def _select_start(starts, spawn):
     return starts[spawn]
 
 
+def _perlin_enabled(root, library):
+    candidates = [ac_config_file(library, "extension/general.ini")] if library is not None else []
+    candidates.append(root.parent.parent.parent / "extension/config/general.ini")
+    candidates.extend(content.parent / "extension/config/general.ini" for content in ac_steam_content())
+    for config in dict.fromkeys(candidates):
+        try:
+            section = dict(sections(config)).get("PHYSICS_EXPERIMENTS", {})
+        except OSError:
+            continue
+        value = section.get("TYRE_PERLIN_SURFACE_NOISE", "").strip().lower()
+        if value in ("1", "true", "0", "false"):
+            return value in ("1", "true")
+    return True
+
+
 class Track:
-    def __init__(self, track_dir=None, geometry=False, spawn=None):
+    def __init__(self, track_dir=None, geometry=False, spawn=None, *, library_root=None):
         self.surface = None
         self.obstacles = TrackObstacles()
         self._height_query = None
@@ -201,7 +219,8 @@ class Track:
         models = track_models(self.root)
         self.model_paths = tuple(m.path for m in models)
         self.model_path = self.model_paths[0]
-        materials, sounds = {}, {}
+        perlin_enabled = _perlin_enabled(self.root, library_root)
+        materials, sounds, section_ids, profiles = {}, {}, {}, {}
         for section, fields in sections(self.root / "data/surfaces.ini"):
             if section.startswith("SURFACE_") and fields.get("KEY") and "FRICTION" in fields:
                 grip = float(fields["FRICTION"])
@@ -209,6 +228,10 @@ class Track:
                     raise ValueError(f"Invalid friction for {section}")
                 key = fields["KEY"].strip().upper()
                 materials[key] = grip
+                profiles[key] = SurfaceProfile.from_fields(fields, perlin_enabled)
+                index = section.removeprefix("SURFACE_")
+                if index.isdigit():
+                    section_ids[key] = int(index)
                 name = PureWindowsPath(fields.get("WAV", "")).stem.casefold()
                 try:
                     pitch = float(fields.get("WAV_PITCH", 1))
@@ -222,7 +245,7 @@ class Track:
         if physical:
             self.obstacles = TrackObstacles(physical)
             if materials:
-                self.surface = RoadSurface(physical, materials, sounds)
+                self.surface = RoadSurface(physical, materials, sounds, section_ids, profiles)
         with (self.root / "ai/fast_lane.ai").open("rb") as f:
             version, n, _, _ = struct.unpack("<4i", read_ai_bytes(f, 16))
             if version != 7 or not 3 <= n <= 100000:
@@ -281,7 +304,7 @@ class Track:
         self.right = list(map(tuple, self._line - normal * widths[:, 1:2]))
         self._elevation = line[:, 1].copy()
 
-    def road_at(self, x, z, with_sound=False):
+    def road_at(self, x, z, with_sound=False, *, with_material=False):
         j = self.segment
         if j is None:
             j = int(np.argmin((self._line[:, 0]-x)**2 + (self._line[:, 1]-z)**2))
@@ -290,11 +313,21 @@ class Track:
         slope = (self._elevation[(j+1) % len(self._line)] - self._elevation[j]) / self._length[j]
         height = self._elevation[j] + min(self._length[j], max(0.,distance))*slope
         if self.surface is not None:
-            contact = self.surface.sample(x, z, height, with_sound=with_sound)
-            if contact is not None:
-                return contact
+            hit = self.surface.sample_details(x, z, height)
+            if hit is not None:
+                contact = hit[:5 if with_sound else 4]
+                return (*contact, hit.key, hit.section_index) if with_material else contact
+        if distance < 0 or distance > self._length[j]:
+            # Wheels can straddle an AI segment boundary. Clamping all four to the
+            # centre's segment would put false ledges in the fallback road plane.
+            j, along = self._nearest_segment(x, z)
+            unit = self._unit[j]
+            slope = (self._elevation[(j+1) % len(self._line)] - self._elevation[j]) / self._length[j]
+            height = self._elevation[j] + along*slope
         contact = (float(height), 1., float(slope*unit[0]), float(slope*unit[1]))
-        return (*contact, ("", 1.)) if with_sound else contact
+        if with_sound:
+            contact += (("", 1.),)
+        return (*contact, "", -1) if with_material else contact
 
     def height_at(self, x, z):
         key = (x, z, self.segment)
@@ -303,15 +336,25 @@ class Track:
             self._height_value = self.road_at(x,z)[0]
         return self._height_value
 
-    def wheel_contacts(self, state, params, with_sound=False):
+    def wheel_contacts(self, state, params, with_sound=False, *, with_materials=False):
         sn, cs = math.sin(state.heading), math.cos(state.heading)
-        grips, heights, normals, sounds, dx, dz = [], [], [], [], 0., 0.
+        grips, heights, normals, sounds = [], [], [], []
+        keys, sections = [], []
+        need_material = with_materials and self.surface is not None
         for track, forward in ((params.front_track_m, params.wheelbase_m*(1-params.front_weight_fraction)),
                                (params.rear_track_m, -params.wheelbase_m*params.front_weight_fraction)):
             for chassis_left in (track/2, -track/2):
                 left = chassis_left - params.cg_offset_left_m
-                contact = self.road_at(state.x + sn*forward + cs*left,
-                                       state.z + cs*forward - sn*left, with_sound=with_sound)
+                x = state.x + sn*forward + cs*left
+                z = state.z + cs*forward - sn*left
+                if need_material:
+                    contact = self.road_at(x, z, with_sound=with_sound, with_material=True)
+                else:
+                    contact = self.road_at(x, z, with_sound=with_sound)
+                if with_materials:
+                    key, section = contact[-2:] if need_material else ("", -1)
+                    keys.append(key)
+                    sections.append(section)
                 height, grip, sx, sz = contact[:4]
                 if with_sound:
                     sounds.append(contact[4])
@@ -319,12 +362,17 @@ class Track:
                 heights.append(height)
                 norm = math.sqrt(1 + sx*sx + sz*sz)
                 normals.append((-sx/norm, 1/norm, -sz/norm))
-                dx += sx/4
-                dz += sz/4
-        result = (tuple(grips), (dx*sn + dz*cs, dx*cs - dz*sn), tuple(heights), tuple(normals))
-        return (*result, tuple(sounds)) if with_sound else result
+        # A crest under one wheel can have a steep face. Its local normal belongs to
+        # that contact; its height relative to the other wheels determines the support plane.
+        fl, fr, rl, rr = heights
+        grade = ((fl-rl) + (fr-rr)) / (2*params.wheelbase_m)
+        crossfall = .5*((fl-fr)/params.front_track_m + (rl-rr)/params.rear_track_m)
+        result = (tuple(grips), (grade, crossfall), tuple(heights), tuple(normals))
+        if with_sound:
+            result += (tuple(sounds),)
+        return (*result, tuple(keys), tuple(sections)) if with_materials else result
 
-    def progress(self, x, z):
+    def _nearest_segment(self, x, z):
         n = len(self._line)
         ids = (
             np.arange(n)
@@ -337,8 +385,11 @@ class Track:
         )
         residual = delta - self._unit[ids] * along[:, None]
         j = int(np.argmin(np.einsum("ij,ij->i", residual, residual)))
-        self.segment = int(ids[j])
-        return float((self._cum[self.segment] + along[j]) / self.length)
+        return int(ids[j]), float(along[j])
+
+    def progress(self, x, z):
+        self.segment, along = self._nearest_segment(x, z)
+        return float((self._cum[self.segment] + along) / self.length)
 
     def crossing(self, previous, current, gate=0):
         if not self.gates:

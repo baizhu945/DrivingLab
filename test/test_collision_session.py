@@ -125,6 +125,47 @@ class CollisionSessionTests(unittest.TestCase):
                 finally:
                     sim.close()
 
+    def test_script_wheel_and_accelerometer_follow_a_one_sided_step(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        data = root/"data"
+        data.mkdir()
+        (data/"script.lua").write_text("""
+            function script.update(dt)
+              local p = ac.accessCarPhysics()
+              ac.broadcastSharedEvent('sample', {az=p.gForces.y, carAz=car.acceleration.y,
+                 steerG=p.gForces.x, pitchRate=p.localAngularVelocity.x,
+                 front=car.wheels[0].suspensionTravel, hub=car.wheels[0].position.y})
+            end
+        """)
+        axle = dict(hub_mass_kg=20.,wheel_rate_n_m=30000.,bump=[[0,0],[1,1800]],
+                    rebound=[[0,0],[1,2200]])
+        config = dict(front_suspension=axle, rear_suspension=axle, mass_kg=750.,
+                      front_tyre_rate_n_per_m=150000.,rear_tyre_rate_n_per_m=150000.)
+        args = SimpleNamespace(hz=120,track_dir=None,mesh=root/'car.kn5',vehicle_config=config,
+                               csv=None,headless=True,controller=None,external=None,seconds=2,
+                               heading=0.,spawn="grid",library_root=root/"library")
+        track = Track()
+        bump = 0.
+        track.road_at = lambda x,z,with_sound=False: ((bump if x>0 and z>0 else 0.),1.,0.,0.) + (
+            (("",1.),) if with_sound else ())
+        with patch("driving_lab.main.Track",return_value=track):
+            sim=Simulation(args)
+        self.addCleanup(sim.close)
+        self.assertTrue(sim.state.suspension_active)
+        bump=.03
+        drive=dict(steer_deg=0.,throttle=0.,brake=1.)
+        results=[]
+        for _ in range(24):
+            before=sim.state
+            results.append(sim.step(drive))
+            payload=sim.car_script.events["sample"]
+            self.assertAlmostEqual(payload["az"], before.acceleration_body_z_g)
+            self.assertAlmostEqual(payload["carAz"], payload["az"])
+            self.assertAlmostEqual(payload["hub"], before.wheel_hub_height_m[0])
+        self.assertGreater(max(abs(r["acceleration_body_z_g"]) for r in results), .01)
+        self.assertGreater(max(r["wheel_suspension_travel_m"][0] for r in results), .001)
+        self.assertGreater(max(abs(r["body_roll_rad"]) for r in results), .0001)
+
     def test_script_receives_velocity_at_the_chassis_reference(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (root / "data").mkdir()

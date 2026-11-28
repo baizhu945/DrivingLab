@@ -369,7 +369,9 @@ class Geometry:
 def pose_part(gl, part, state):
     """Pose pretransformed vertices about the model-space pivot of their own dummy."""
     x, y, z = part.pivot
-    gl.Translatef(x, y, z)
+    travel = getattr(state, "wheel_suspension_travel_m", None)
+    lift = travel[part.wheel] if travel is not None and part.wheel is not None else 0.
+    gl.Translatef(x, y + lift, z)
     if part.kind == "handwheel":
         # Positive driver input moves the top of the handwheel to the driver's left (+X).
         gl.Rotatef(-state.steering_angle_deg, *part.axis)
@@ -577,11 +579,20 @@ class View:
             if hasattr(self.sim.track, "height_at")
             else 0.0
         )
-        if getattr(self, "model_mount", None) is None:
+        mount = getattr(self, "model_mount", None)
+        if getattr(state, "suspension_active", False):
+            body = np.eye(4)
+            body[:3, :3] = np.asarray(state.chassis_axes).T
+            body[:3, 3] = x, state.body_height_m, z
+            if mount is not None:
+                body = body @ mount
+            else:
+                # For a mesh without an authored mount, retain its nominal clearance.
+                body[:3, 3] += body[:3, 1] * (.015 - self.car.min_y - self.sim.vehicle.parameters.cg_height_m)
+        elif mount is None:
             body = body_transform(state, ground, self.car.min_y)
         else:
-            # Mount the visual shell and driver eye relative to the same CG as its collider.
-            body = body_transform(state, ground, .015 - self.sim.vehicle.parameters.cg_height_m) @ self.model_mount
+            body = body_transform(state, ground, .015 - self.sim.vehicle.parameters.cg_height_m) @ mount
         g.MatrixMode(0x1701)
         g.LoadIdentity()
         if camera == "map":
@@ -616,7 +627,9 @@ class View:
                     else (1.6 * length, 0.75 * length, 0.18)
                 )
                 camera_up = body[:3, 1] if camera == "nose" else np.array([0., 1., 0.])
-                eye = np.array([x, ground, z]) - dist * body[:3, 2] + up * camera_up
+                floor = (state.body_height_m - self.sim.vehicle.parameters.cg_height_m
+                         if getattr(state, "suspension_active", False) else ground)
+                eye = np.array([x, floor, z]) - dist * body[:3, 2] + up * camera_up
             # AC local +X points left and +Z forward; OpenGL eye +X points right.
             # The chase camera follows grade but keeps a level lateral horizon.
             right = np.array([-cs, 0, sn]) if camera == "chase" else -body[:3, 0]

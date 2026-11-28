@@ -23,13 +23,23 @@ from driving_lab.physics.vehicle import GRAVITY, Parameters, Vehicle
 from driving_lab.physics.vehicle_collision import CollisionBody
 
 
+def body_rotation(heading, pitch, roll):
+    """World-space columns for chassis left, up and forward. Nose-up and left-up are positive."""
+    sh, ch = math.sin(heading), math.cos(heading)
+    sp, cp = math.sin(pitch), math.cos(pitch)
+    sr, cr = math.sin(roll), math.cos(roll)
+    return np.array(((ch*cr-sh*sp*sr, -ch*sr-sh*sp*cr, sh*cp),
+                     (cp*sr, cp*cr, sp),
+                     (-sh*cr-ch*sp*sr, sh*sr-ch*sp*cr, ch*cp)))
+
+
 class Simulation:
     def __init__(self, args):
         self.args = args
         self.dt = 1 / args.hz
         spawn = None if args.spawn in ("track", "recorded") else args.spawn
-        self.track = Track(args.track_dir, geometry=not args.headless, spawn=spawn)
         self.root = ContentLibrary(getattr(args, "library_root", None)).root
+        self.track = Track(args.track_dir, geometry=not args.headless, spawn=spawn, library_root=self.root)
         car_dir = args.mesh.parent if args.mesh else None
         race = matched_race(self.root, car_dir, args.track_dir)
         self.skin_dir = selected_skin(car_dir, race)
@@ -56,7 +66,7 @@ class Simulation:
         basic = read_ini(car_dir / "data/car.ini").get("BASIC", {}) if car_dir else {}
         self.graphics_offset = graphics_mount(basic)[:3, 3]
         self.collision_body = (CollisionBody.from_car(car_dir, self.vehicle.parameters)
-                               if self.track.obstacles else None)
+                               if self.track.obstacles or (self.vehicle.suspension and self.track.surface) else None)
         self.driveline = Driveline.from_car(car_dir, self.vehicle.parameters)
         self.script_dir = None
         if car_dir and not getattr(args, "no_car_script", False) and (car_dir / "data/script.lua").is_file():
@@ -161,18 +171,50 @@ class Simulation:
             self.disable_car_script(error)
             return {}
 
-    def observe(self):
+    def observe(self, previous=None):
         s = self.state
         s.ballast_kg = self.ballast_kg
         progress = self.track.progress(s.x, s.z)
-        grip, gradient, heights, normals, s.wheel_surface_sounds = self.track.wheel_contacts(
-            s, self.vehicle.parameters, with_sound=True)
+        (grip, gradient, heights, normals, s.wheel_surface_sounds, s.wheel_surface_keys,
+         s.wheel_surface_indices) = self.track.wheel_contacts(s, self.vehicle.parameters, with_sound=True,
+                                                             with_materials=True)
         self.vehicle.surface_grip = s.surface_grip = grip
         self.vehicle.road_gradient = s.road_gradient = gradient
         s.wheel_contact_height_m, s.wheel_contact_normal = heights, normals
         p = self.vehicle.parameters
-        rotation = road_rotation(s.heading, gradient)
-        height = self.track.height_at(s.x, s.z) + p.cg_height_m / rotation[1, 1]
+        if self.vehicle.suspension is not None and not self.vehicle.suspension.ready:
+            vars(s).update(self.vehicle.set_road_heights(heights))
+        if getattr(s, "suspension_active", False):
+            rotation = body_rotation(s.heading, s.body_pitch_rad, s.body_roll_rad)
+            height = s.body_height_m
+            sn, cs = math.sin(s.heading), math.cos(s.heading)
+            velocity = (sn*s.vx_mps + cs*s.vy_mps, s.body_vertical_velocity_mps,
+                        cs*s.vx_mps - sn*s.vy_mps)
+            # Angular velocity at the chassis in local left/up/forward axes.
+            sr, cr = math.sin(s.body_roll_rad), math.cos(s.body_roll_rad)
+            omega = s.yaw_rate * rotation[1] + np.array(
+                (-cr*s.body_pitch_rate_rad_s, sr*s.body_pitch_rate_rad_s, s.body_roll_rate_rad_s))
+            s.chassis_angular_velocity = tuple(map(float, omega))
+            world_velocity = np.asarray(velocity) - rotation @ np.cross(omega, self.chassis_cg)
+            s.chassis_velocity_world_mps = tuple(map(float, world_velocity))
+            s.chassis_local_velocity = tuple(map(float, rotation.T @ world_velocity))
+            if previous is not None and getattr(previous, "suspension_active", False):
+                # AC's accelerometer is at the physics chassis origin, in chassis
+                # axes. Include the angular acceleration of that offset point.
+                local_g = rotation.T @ (world_velocity - previous.chassis_velocity_world_mps) / (self.dt * GRAVITY)
+                s.acceleration_body_y_g, s.acceleration_body_z_g, s.acceleration_body_x_g = map(float, local_g)
+            points = []
+            for i in range(4):
+                front = i < 2
+                forward = p.wheelbase_m * (int(front) - p.front_weight_fraction)
+                half_track = .5 * (p.front_track_m if front else p.rear_track_m)
+                left = (half_track if i % 2 == 0 else -half_track) - p.cg_offset_left_m
+                points.append((s.x + sn*forward + cs*left, heights[i], s.z + cs*forward - sn*left))
+            s.wheel_contact_points_m = tuple(points)
+            s.wheel_hub_positions_m = tuple((x, y, z) for (x, _, z), y in zip(points, s.wheel_hub_height_m))
+        else:
+            rotation = road_rotation(s.heading, gradient)
+            height = self.track.height_at(s.x, s.z) + p.cg_height_m / rotation[1, 1]
         chassis = np.array((s.x, height, s.z)) - rotation @ self.chassis_cg
         s.chassis_world_m = tuple(map(float, chassis))
         s.chassis_axes = tuple(tuple(map(float, axis)) for axis in rotation.T)
@@ -203,6 +245,11 @@ class Simulation:
                         enabled=True, **self.csv.switches_at(t))
         return self.driver.control(self.tick*self.dt, self.observation.copy())
 
+    def _ground_contact(self, car):
+        vertical = car.suspension
+        rotation = body_rotation(car.heading, vertical.pitch_rad, vertical.roll_rad)
+        return self.collision_body.underbody.resolve(self.track.surface, car, rotation, sum(vertical.road)*.25)
+
     def step(self, command):
         if self.finished:
             return self.observation
@@ -216,9 +263,20 @@ class Simulation:
             if forces:
                 torques = tuple(a+b for a,b in zip(torques, self.car_script.wheel_torques))
             forces = dict(wheel_torques=torques)
-        snapshot = self.vehicle.step(**action, **forces)
+        if self.vehicle.suspension is not None:
+            # Sample the destination of this fixed tick. Feeding the last frame's
+            # ground here would delay the axle response by a full physics tick.
+            sn, cs = math.sin(last.heading), math.cos(last.heading)
+            next_pose = SimpleNamespace(x=last.x + self.dt*(sn*last.vx_mps + cs*last.vy_mps),
+                                        z=last.z + self.dt*(cs*last.vx_mps - sn*last.vy_mps),
+                                        heading=last.heading + self.dt*last.yaw_rate)
+            next_heights = self.track.wheel_contacts(next_pose, self.vehicle.parameters)[2]
+            self.vehicle.set_road_heights(next_heights)
+        floor_contact = (self._ground_contact if self.vehicle.suspension and self.track.surface
+                         and self.collision_body is not None and len(self.collision_body.underbody.faces) else None)
+        snapshot = self.vehicle.step(**action, **forces, floor_contact=floor_contact)
         impact = None
-        if self.collision_body is not None:
+        if self.collision_body is not None and self.track.obstacles:
             impact = self.collision_body.resolve(
                 self.vehicle, last, self.track.obstacles,
                 self.track.height_at(last.x, last.z), self.dt)
@@ -233,15 +291,20 @@ class Simulation:
                 free_left = free["vx_mps"]*sn + free["vy_mps"]*cs
                 snapshot["acceleration_body_x_g"] += (snapshot["vx_mps"]-free_forward) / (self.dt*GRAVITY)
                 snapshot["acceleration_body_y_g"] += (snapshot["vy_mps"]-free_left) / (self.dt*GRAVITY)
+        ground_impact = self.vehicle.ground_hit
+        if ground_impact is not None:
+            impact = max(impact or 0., ground_impact)
         s = self.state = SimpleNamespace(**snapshot)
         s.collision_speed_mps = impact if impact is not None else 0.
         s.track_contact = impact is not None
+        s.underbody_contact = ground_impact is not None
+        s.underbody_impact_speed_mps = ground_impact or 0.
         if use_engine:
             s.engine_rpm = self.driveline.rpm
             s.transmission_gear = self.driveline.gear
         self.tick += 1
         s.lap = self.timing.completed
-        self.observe()
+        self.observe(last)
         self.timing.advance(last, s, self.dt)
         s.lap = self.timing.completed
         s.penalty_s = self.timing.rules.penalty_s

@@ -223,6 +223,10 @@ class TrackRules:
                     side=vector(self._axes[0]), up=vector(self._axes[1]), look=vector(self._axes[2]),
                     speed=state.speed_kmh, heading=state.heading, number=getattr(state,"lap",self._lap_number),
                     steering=getattr(state, "wheel_steer_rad", (0.,)*4),
+                    hubs=[vector(hub) for hub in getattr(state, "wheel_hub_positions_m", ())],
+                    travel=getattr(state, "wheel_suspension_design_travel_m",
+                                   getattr(state, "wheel_suspension_travel_m", (0.,)*4)),
+                    sections=getattr(state, "wheel_surface_indices", (-1,)*4),
                     valid=getattr(state,"is_lap_valid",True))
 
     def _current(self):

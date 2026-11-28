@@ -23,7 +23,15 @@ def public_wheels(state):
                          load=state.wheel_load_n[i], angularSpeed=state.wheel_angular_speed_rad_s[i],
                          camber=math.degrees(state.wheel_camber_rad[i]), toeIn=-math.degrees(steer),
                          fx=-(fx*cs+fy*sn), fy=fy*cs-fx*sn, mz=state.wheel_aligning_torque_nm[i],
-                         surfaceGrip=state.surface_grip[i])
+                         surfaceGrip=state.surface_grip[i], suspensionTravel=0.,
+                         surfaceSectionIndex=getattr(state, "wheel_surface_indices", (-1,)*4)[i])
+        if getattr(state, "suspension_active", False):
+            result[i]["suspensionTravel"] = getattr(state, "wheel_suspension_design_travel_m",
+                                                   state.wheel_suspension_travel_m)[i]
+            if hasattr(state, "wheel_hub_positions_m"):
+                result[i]["position"] = dict(zip(("x", "y", "z"), state.wheel_hub_positions_m[i]))
+                result[i]["contactPoint"] = dict(zip(("x", "y", "z"), state.wheel_contact_points_m[i]))
+                result[i]["contactNormal"] = dict(zip(("x", "y", "z"), state.wheel_contact_normal[i]))
     return result
 
 
@@ -92,12 +100,19 @@ class CarScript:
         position = (state.position_ac_world_x_m, state.position_ac_world_y_m, state.position_ac_world_z_m)
         axes = getattr(state, "chassis_axes", ((cs, 0, -sn), (0, 1, 0), (sn, 0, cs)))
         car.update(position=vec(*position), side=vec(*axes[0]), up=vec(*axes[1]), look=vec(*axes[2]))
+        local_velocity = getattr(state, "chassis_local_velocity",
+                                 (state.vy_mps - state.yaw_rate*p.cg_offset_forward_m, 0.,
+                                  state.vx_mps + state.yaw_rate*p.cg_offset_left_m))
+        angular_velocity = getattr(state, "chassis_angular_velocity", (0., state.yaw_rate, 0.))
+        local_g = vec(state.acceleration_body_y_g, state.acceleration_body_z_g, state.acceleration_body_x_g)
+        if hasattr(state, "chassis_velocity_world_mps"):
+            car["velocity"] = vec(*state.chassis_velocity_world_mps)
+        car.update(localVelocity=vec(*local_velocity), localAngularVelocity=vec(*angular_velocity),
+                   acceleration=local_g)
         physics = dict(dt=dt, gas=gas, brake=brake, gear=gear,
                        # The physics API reports velocity at the chassis origin.
-                       localVelocity=vec(state.vy_mps - state.yaw_rate*p.cg_offset_forward_m, 0,
-                                         state.vx_mps + state.yaw_rate*p.cg_offset_left_m),
-                       localAngularVelocity=vec(0, state.yaw_rate, 0),
-                       gForces=vec(state.acceleration_body_y_g, 0, state.acceleration_body_x_g),
+                       localVelocity=vec(*local_velocity), localAngularVelocity=vec(*angular_velocity),
+                       gForces=dict(local_g),
                        position=vec(*getattr(state, "chassis_world_m", position)),
                        side=vec(*axes[0]), up=vec(*axes[1]), look=vec(*axes[2]))
         wheels = {}
@@ -111,8 +126,8 @@ class CarScript:
             spin = state.wheel_angular_speed_rad_s[i]
             fx = state.wheel_longitudinal_force_n[i]
             fy = state.wheel_lateral_force_n[i]
-            wheel_heading = state.heading + angle
-            ws, wc = math.sin(wheel_heading), math.cos(wheel_heading)
+            wheel_look = vec(*(ca*f + sa*l for f, l in zip(axes[2], axes[0])))
+            wheel_side = vec(*(ca*l - sa*f for l, f in zip(axes[0], axes[2])))
             wheels[i] = dict(angularSpeed=spin, tyreRadius=radius, load=state.wheel_load_n[i],
                              fx=-(fx * ca + fy * sa), fy=fy * ca - fx * sa,
                              slipAngle=state.wheel_slip_angle_rad[i], slipRatio=state.wheel_slip_ratio[i],
@@ -120,7 +135,7 @@ class CarScript:
                              mz=state.wheel_aligning_torque_nm[i],
                              contactPoint=vec(state.x + sn*longitudinal + cs*lateral, state.wheel_contact_height_m[i],
                                               state.z + cs*longitudinal - sn*lateral),
-                             contactNormal=vec(*state.wheel_contact_normal[i]), side=vec(wc, 0, -ws), look=vec(ws, 0, wc))
+                             contactNormal=vec(*state.wheel_contact_normal[i]), side=wheel_side, look=wheel_look)
         frame = dict(time=state.time_s, car=car, physics=physics, wheels=wheels)
         try:
             output = self.advance(self.vm.table_from(frame, recursive=True), initializing)

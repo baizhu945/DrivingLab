@@ -365,7 +365,10 @@ class CollisionBody:
                     i,
                 )
             )
-        return cls(parts)
+        from driving_lab.physics.ground_contact import Underbody
+        result = cls(parts)
+        result.underbody = Underbody(triangles, shape["boxes"])
+        return result
 
     def _parts(self, wheel_angles):
         for part in self.parts:

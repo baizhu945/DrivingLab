@@ -2,6 +2,7 @@
 
 import bisect
 import math
+import re
 from itertools import pairwise
 
 import numpy as np
@@ -140,6 +141,225 @@ def linkage_curve(controls, suspension):
         "steering_curve": curve,
         "steering_camber_curve": [(float(h), camber[-i - 1], camber[i]) for i, h in enumerate(inputs)],
     }
+
+
+def _corner_leverage(section, elements, side):
+    """Differentiate the nominal mirrored corner's rigid link and hinge constraints.
+
+    Coordinates in POS_A/B share the wheel-local reference. Treat unmirrored
+    sprung subframes as chassis here. The tie rod holds steering fixed as the
+    hub rises; rotations of point-like links may be free, but their endpoint
+    velocities and the spring extension must be determined.
+    """
+    bodies = ["HUB_L"] + [v for k,v in section.items() if k.endswith("_NAME")
+                          and section.get(k[:-5]+"_MIRROR") == "1"]
+    if len(set(bodies)) != len(bodies) or len(bodies) > 32:
+        return {}, {}
+    def jac(name, point):
+        matrix = np.zeros((3,6*len(bodies)))
+        if name in bodies:
+            j = 6*bodies.index(name)
+            x,y,z = point
+            matrix[:,j:j+3] = np.eye(3)
+            matrix[:,j+3:j+6] = ((0,z,-y),(-z,0,x),(y,-x,0))
+        return matrix
+
+    rows, hinges = [], {}
+    for key in section:
+        if not re.fullmatch(r"(DJ|HJ)\d+|STEER_JOINT_\d+", key) :
+            continue
+        # The two halves can have different fore/aft pickup points (e.g. a
+        # Z-bar). A coincident inter-member hinge transfers its axis to both
+        # halves; the separate droplinks still use their respective parity.
+        parity = section.get(key+"_PARITY")
+        if key.startswith("DJ") and parity in ("0","1") and parity != side:
+            continue
+        a,b = (section.get(key+"_BODY_"+end, "CHASSIS") for end in "AB")
+        if not (a in bodies or b in bodies):
+            continue
+        pa,pb = (vector(section,key+"_POS_"+end) for end in "AB")
+        if pa is None or pb is None:
+            continue
+        delta = pb-pa
+        length = np.linalg.norm(delta)
+        if length < 1e-8:
+            continue
+        axis = delta/length
+        if key.startswith("HJ"):
+            if a == b:
+                hinges[section[key]] = (a, axis)
+            else:
+                # Equal velocities at both points allow only rotation about the hinge.
+                for point in (pa,pb):
+                    rows.extend(jac(a,point)-jac(b,point))
+        else:
+            rows.append(axis @ (jac(b,pb)-jac(a,pa)))
+    rows.append(jac("HUB_L",(0,0,0))[1])
+    matrix = np.asarray(rows)
+    rhs = np.zeros(len(rows))
+    rhs[-1] = 1.
+    velocity = np.linalg.lstsq(matrix,rhs,rcond=None)[0]
+    if np.max(abs(matrix @ velocity-rhs)) > 1e-5:
+        return {}, {}
+    def determined(row):
+        # Discard unsupported or disconnected mechanisms whose force point is free.
+        multipliers = np.linalg.lstsq(matrix.T,row,rcond=None)[0]
+        return np.max(abs(matrix.T @ multipliers-row)) < 1e-6
+    coils, bars = {}, {}
+    for key,e in elements.items():
+        if "_COILOVER_" in key:
+            pa,pb = vector(e,"POS_A"),vector(e,"POS_B")
+            if pa is None or pb is None or np.linalg.norm(pb-pa) < 1e-8:
+                continue
+            row = (pb-pa)/np.linalg.norm(pb-pa) @ (jac(e.get("BODY_B"),pb)-jac(e.get("BODY_A"),pa))
+            ratio = abs(float(row @ velocity))
+            if 1e-4 < ratio and determined(row):
+                coils[key] = ratio
+        elif "_TORSION_" in key and e.get("HINGE") in hinges:
+            body,axis = hinges[e["HINGE"]]
+            j = 6*bodies.index(body)+3
+            row = np.zeros(len(velocity))
+            row[j:j+3] = axis
+            if determined(row):
+                # Angular velocity is an axial vector: mirrored members about a
+                # lateral axis twist in roll; about a vertical/longitudinal axis in heave.
+                if abs(axis[0]) > .999 or abs(axis[0]) < .001:
+                    angular_rate = float(row @ velocity)
+                    reflection = 1. if side == "0" or abs(axis[0]) > .999 else -1.
+                    bars[key] = reflection*angular_rate
+    return coils,bars
+
+
+def cosmic_leverage(section, elements):
+    left, left_bars = _corner_leverage(section,elements,"0")
+    right, right_bars = _corner_leverage(section,elements,"1")
+    coils = {k: math.sqrt(.5*(v*v+right[k]**2)) for k,v in left.items() if k in right}
+    links = {}
+    for k, a in left_bars.items():
+        if k in right_bars:
+            b = right_bars[k]
+            # Energy = 1/2 k(theta_L-theta_R)^2. Project onto heave and
+            # roll of the symmetric axle, retaining crossed droplink signs.
+            links[k] = (((a+b)*.5)**2, ((a-b)*.5)**2)
+    return coils,links
+
+
+def longitudinal_flex_rate(section,elements,coil):
+    """Wheel-difference stiffness of a sprung subframe's chassis-flex hinge."""
+    supported = {coil.get("BODY_A"),coil.get("BODY_B")}
+    for name, torsion in elements.items():
+        if "_TORSION_" not in name:
+            continue
+        key = next((k for k,v in section.items() if re.fullmatch(r"HJ\d+",k)
+                    and v==torsion.get("HINGE")),None)
+        if key is None:
+            continue
+        bodies = {section.get(key+"_BODY_"+s,"CHASSIS") for s in "AB"}
+        if "CHASSIS" not in bodies or not (bodies-{"CHASSIS"}) & supported:
+            continue
+        pa,pb = (vector(section,key+"_CARPOS_"+s) for s in "AB")
+        if pa is None or pb is None or np.linalg.norm(pb-pa)<1e-8:
+            continue
+        axis = (pb-pa)/np.linalg.norm(pb-pa)
+        track = scalar(section,"TRACK",0.)
+        rate = scalar(torsion,"RATE",0.)
+        if abs(axis[2])>.9 and track>0 and rate>0:
+            return math.degrees(rate)/(track*axis[2])**2
+    return None
+
+
+def damper_table(data, damper, setup, axle, side, direction, motion):
+    """Combine authored force-vs-speed LUTs at their shared transition speed."""
+    curves = []
+    for band,prefix in (("SLOW",""),("FAST","FAST_")):
+        name = f"DAMPER_{prefix}{direction}_{side}_C0"
+        index = int(scalar(setup.get(name, {}), "DEFAULT", 0))
+        points = lut(data, damper.get(f"{direction}_{band}_{index}", ""))
+        if points and min(min(x,y) for x,y in points) >= 0:
+            curves.append(points)
+    points = [(0.,0.)]
+    for curve in curves:
+        offset = points[-1][1]-curve[0][1] if curve[0][0] == points[-1][0] else 0.
+        points.extend((x, max(0.,y+offset)) for x,y in curve if x>points[-1][0])
+    if len(points)>1:
+        return [(x/motion,y*motion) for x,y in points]
+    slow = scalar(axle,"DAMP_"+direction,0.)
+    fast = scalar(axle,"DAMP_FAST_"+direction,slow)
+    knee = scalar(axle,"DAMP_FAST_"+direction+"THRESHOLD",1.)
+    if knee <= 0 or knee > 100 or min(slow,fast)<0:
+        return [(0.,0.),(100.,max(0.,slow)*100.)]
+    return [(0.,0.),(knee,slow*knee),(knee+100.,slow*knee+100.*fast)]
+
+
+def suspension_data(model, data, suspension, tyres, dampers, setup, car):
+    """Import only axles with usable springs, tyre stiffness and unsprung masses."""
+    suffix = compound_suffix(tyres)
+    for axle,side in (("FRONT","LF"),("REAR","LR")):
+        wheel = suspension.get(axle,{})
+        tyre = tyres.get(axle+suffix,{})
+        hub = scalar(wheel,"HUB_MASS",0.)
+        if hub<=0 or model.get(axle.lower()+"_tyre_rate_n_per_m",0.)<=0:
+            continue
+        rate = scalar(wheel,"SPRING_RATE",0.)
+        motion = 1.
+        roll = scalar(suspension.get("ARB",{}),axle,0.)
+        heave = 0.
+        bump, droop = (scalar(wheel,k) for k in ("BUMPSTOP_UP","BUMPSTOP_DN"))
+        extra = {}
+        stop = scalar(wheel,"BUMP_STOP_RATE",0.)
+        if wheel.get("TYPE","").upper()=="COSMIC":
+            elements = {k:v for k,v in suspension.items() if k.startswith(axle+"_")}
+            coils,bars = cosmic_leverage(wheel,elements)
+            # A single symmetric corner coilover is supported. Do not sum unrelated
+            # heave actuators or apply a piston rate as a wheel rate without geometry.
+            key = axle+"_COILOVER_0"
+            if key not in coils or len(coils)!=1:
+                continue
+            motion = coils[key]
+            coil = elements[key]
+            rate = scalar(coil,"RATE",0.)*motion**2
+            stop = scalar(coil,"END_RATE",0.)*motion**2
+            length = float(np.linalg.norm(vector(coil,"POS_B")-vector(coil,"POS_A")))
+            minimum,maximum = (scalar(coil,k) for k in ("MIN_LENGTH","MAX_LENGTH"))
+            bump = (length-minimum)/motion if minimum is not None and minimum>0 else None
+            droop = (maximum-length)/motion if maximum is not None and maximum>0 else None
+            if minimum is not None and maximum is not None and minimum>=maximum:
+                bump = droop = None
+            # Wheel travel is measured from loaded equilibrium; COSMIC lengths,
+            # rubber gap and preload are specified at the design pickup locations.
+            extra["design_preload_n"] = (scalar(coil,"PRELOAD_FORCE",0.) +
+                                         scalar(coil,"PRELOAD",0.)*scalar(coil,"RATE",0.))*motion
+            extra["end_taper_mps"] = max(0.,scalar(coil,"END_VTAPER",0.))/motion
+            extra["end_release_mps"] = max(0.,scalar(coil,"END_VMAX",0.))/motion
+            rubber = lut(data,coil.get("BUMPSTOP_LUT"))
+            if (len(rubber)>=2 and rubber[0]==(0.,0.) and
+                    all(a[1]<=b[1] for a,b in zip(rubber,rubber[1:]))):
+                extra["rubber_gap_m"] = max(0.,scalar(coil,"BUMPSTOP_GAP",0.))/motion
+                extra["rubber_curve"] = [(x/motion,y*motion) for x,y in rubber]
+            for name,(anti,common) in bars.items():
+                # COSMIC RATE is torque per degree; Jacobians use radians per metre.
+                torsion = math.degrees(scalar(elements[name],"RATE",0.))
+                roll += torsion*anti
+                heave += torsion*common
+            flex = longitudinal_flex_rate(wheel,elements,coil)
+            if flex and rate > 0:
+                pair = .5*rate+roll
+                roll = max(0., 1/(1/pair+1/flex)-.5*rate)
+        if rate <= 0:
+            continue
+        table = dampers.get(axle+"_C0",{}) if dampers.get("HEADER",{}).get("ENABLE")=="1" else {}
+        model[axle.lower()+"_suspension"] = dict(
+            hub_mass_kg=hub, wheel_rate_n_m=rate, tyre_damping_ns_m=max(0.,scalar(tyre,"DAMP",0.)),
+            bump=damper_table(data,table,setup,wheel,side,"BUMP",motion),
+            rebound=damper_table(data,table,setup,wheel,side,"REBOUND",motion),
+            roll_link_n_m=max(0.,roll), heave_link_n_m=max(0.,heave),
+            bump_gap_m=bump, droop_gap_m=droop, stop_rate_n_m=max(0.,stop), **extra)
+    if "front_suspension" in model and "rear_suspension" in model:
+        sprung = model.get("mass_kg",0.)-2*sum(model[k+"_suspension"]["hub_mass_kg"] for k in ("front","rear"))
+        box = vector(car.get("BASIC",{}),"INERTIA")
+        if sprung>0 and box is not None and min(box)>0:
+            model["pitch_inertia_kgm2"] = sprung*(box[1]**2+box[2]**2)/12
+            model["roll_inertia_kgm2"] = sprung*(box[0]**2+box[1]**2)/12
 
 
 def resolve_resource(data, name):

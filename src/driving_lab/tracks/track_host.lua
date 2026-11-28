@@ -164,7 +164,8 @@ local function dispatch(op,frame,dt)
     for i,w in ipairs(geometry.wheels) do
       local sn,cs=math.sin(frame.steering[i]),math.cos(frame.steering[i])
       local s,f=car.side,car.look
-      car.wheels[i-1]={position=to_world(w.position),look=vec(cs*f.x+sn*s.x,cs*f.y+sn*s.y,cs*f.z+sn*s.z),
+      car.wheels[i-1]={position=frame.hubs[i] or to_world(w.position),suspensionTravel=frame.travel[i],
+                       surfaceSectionIndex=frame.sections[i],look=vec(cs*f.x+sn*s.x,cs*f.y+sn*s.y,cs*f.z+sn*s.z),
                        tyreRadius=w.radius,tyreWidth=w.width}
     end
   end

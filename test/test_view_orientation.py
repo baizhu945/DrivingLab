@@ -203,6 +203,34 @@ class ViewOrientationTests(unittest.TestCase):
         self.view.projection(800, 600, "chase", self.pose)
         self.assertAlmostEqual(self.matrix[0, 1], 0.)  # Chase horizon stays level in bank.
 
+    def test_wheel_mesh_compression_moves_hub_and_keeps_spin_pivot(self):
+        from driving_lab.graphics.native_view import pose_part
+        wheel = moving_part("WHEEL_LF", np.eye(4), None)
+        state = SimpleNamespace(wheel_suspension_travel_m=(.035,0,0,0), wheel_steer_rad=(0,)*4,
+                                wheel_rotation_rad=(1.,0,0,0))
+        gl = Mock()
+        pose_part(gl, wheel, state)
+        self.assertEqual(gl.Translatef.call_args_list, [call(0.,.035,0.),call(0.,0.,0.)])
+        self.assertAlmostEqual(gl.Rotatef.call_args.args[0], math.degrees(1.))
+
+    def test_cockpit_uses_the_sprung_chassis_pose_over_a_kerb(self):
+        from driving_lab.main import body_rotation
+        rotation = body_rotation(self.pose.heading, .045, -.08)
+        self.pose.suspension_active = True
+        self.pose.body_height_m = 5.2
+        self.pose.chassis_axes = rotation.T
+        self.pose.road_gradient = (.8, -.7)
+        self.view.model_mount = np.eye(4)
+        self.view.model_mount[:3, 3] = (0, -.28, .14)
+        _, _, body = self.view.projection(800, 600, "cockpit", self.pose)
+        expected = rotation @ self.view.model_mount[:3,3] + [self.pose.x, 5.2, self.pose.z]
+        np.testing.assert_allclose(body[:3, 3], expected)
+        np.testing.assert_allclose(body[:3, :3], rotation)
+        # A new wheel contact alone cannot snap the shell or driver's eye to a different incline.
+        self.pose.road_gradient = (-.8, .7)
+        _, _, next_body = self.view.projection(800, 600, "cockpit", self.pose)
+        np.testing.assert_array_equal(next_body, body)
+
     def test_cockpit_field_of_view_uses_library_then_linked_settings(self):
         with TemporaryDirectory() as folder:
             root, profile = Path(folder) / "local", Path(folder) / "profile"

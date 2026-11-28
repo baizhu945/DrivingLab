@@ -188,7 +188,15 @@ class LuaApp:
 
     @staticmethod
     def _car_fields(state, ground):
-        return dict(index=0, ballast=getattr(state, "ballast_kg", 0.),
+        vectors = {}
+        if getattr(state, "suspension_active", False):
+            for name, value in zip(("side", "up", "look"), state.chassis_axes):
+                vectors[name] = dict(zip(("x", "y", "z"), value))
+            for name, value in (("velocity", state.chassis_velocity_world_mps),
+                                ("localVelocity", state.chassis_local_velocity),
+                                ("localAngularVelocity", state.chassis_angular_velocity)):
+                vectors[name] = dict(zip(("x", "y", "z"), value))
+        return dict(vectors, index=0, ballast=getattr(state, "ballast_kg", 0.),
                     speedKmh=state.speed_kmh, steer=-state.steering_angle_deg,
                     gas=state.throttle_pct / 100, brake=state.brake_pct / 100,
                     clutch=state.clutch_pct / 100, gear=getattr(state, "transmission_gear", state.gear),

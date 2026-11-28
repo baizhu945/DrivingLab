@@ -100,7 +100,11 @@ apps/
 - 前后轴的载荷转移按轮胎接地点的力和气动力矩计算。声明 `FIN_n` 的车辆还会读取垂直翼面的位置和气动曲线，计算侧滑及转弯时的侧向力和偏航力矩。
 - 常规车辆有可用的发动机扭矩曲线和齿比时，前进挡支持自动升降挡。原生模型读取主减速比、限转和换挡时间。电驱模组可以通过车辆脚本独立指定四个车轮的扭矩。
 
-车身运动采用平面动力学并计入路面坡度。碰撞计算使用按高度分层的车体轮廓，主要模拟固定障碍对车身平移和偏航的作用。车身损坏、翻滚、可移动道具和完整的多刚体悬架仍未模拟。
+有可用弹簧、减振器、轮毂质量及轮胎刚度数据时，模拟器独立计算四个轮毂的上下运动和车身的升沉、俯仰、侧倾。前后轮先后通过同一条路肩时，各自的接触高度会改变轮载和抓地力；车轮离地时支持力降为零。驾驶舱跟随簧载车身，可动轮毂随各自悬架行程升降。缺少相应数据的车辆沿用准静态载荷模型。
+
+路肩从实体赛道网格取高。支持 CSP Perlin 起伏的材质还会读取赛道声明的参数，保留表面本身的法向。路面材质的力反馈振动参数与物理路面高度分别处理。车模随附的碰撞外壳和碰撞盒可与路肩表面接触，影响车身垂向速度及姿态。严重托底、翻滚、结构损坏、可移动障碍物及完整多刚体悬架仍有近似或未覆盖的部分。
+
+脚本观测可读取 `suspension_active`。动态悬架启用时，`wheel_suspension_travel_m` 表示四轮相对于静态平衡位置的行程（米，压缩为正），`wheel_load_n` 表示各轮法向载荷，`acceleration_body_z_g` 表示底盘参考点沿车身上方的加速度。CSP 插件可以通过 `car.wheels[i].suspensionTravel`、`surfaceSectionIndex` 和 `car.acceleration.y` 读取对应通道；对提供设计长度的悬架，CSP 行程使用该设计零点。
 
 ## 操作与脚本
 
@@ -174,5 +178,5 @@ nix-shell --run '"$DRIVING_LAB_PYTHON" -m unittest discover -s test'
 用 Nix 构建 Windows x64 安装包：
 
 ```sh
-nix-shell packaging/windows/shell.nix --run 'python3 packaging/windows/build.py --output DrivingLab-0.2.2-windows-x64-setup.exe'
+nix-shell packaging/windows/shell.nix --run 'python3 packaging/windows/build.py --output DrivingLab-0.3.0-windows-x64-setup.exe'
 ```

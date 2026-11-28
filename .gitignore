@@ -46,6 +46,8 @@
 !/src/driving_lab/physics/__init__.py
 !/src/driving_lab/physics/ac_parameters.py
 !/src/driving_lab/physics/driveline.py
+!/src/driving_lab/physics/ground_contact.py
+!/src/driving_lab/physics/suspension.py
 !/src/driving_lab/physics/tyre_model.py
 !/src/driving_lab/physics/vehicle.py
 !/src/driving_lab/physics/vehicle_collision.py
@@ -62,6 +64,7 @@
 !/src/driving_lab/tracks/__init__.py
 !/src/driving_lab/tracks/lap_timing.py
 !/src/driving_lab/tracks/road_surface.py
+!/src/driving_lab/tracks/surface_profile.py
 !/src/driving_lab/tracks/track.py
 !/src/driving_lab/tracks/track_collision.py
 !/src/driving_lab/tracks/track_host.lua
@@ -98,10 +101,12 @@
 !/test/test_native_controls.py
 !/test/test_platform_runtime.py
 !/test/test_road_surface.py
+!/test/test_ground_contact.py
 !/test/test_session_conditions.py
 !/test/test_track_collision.py
 !/test/test_track_rules.py
 !/test/test_track_starts.py
+!/test/test_suspension.py
 !/test/test_tyre_model.py
 !/test/test_vehicle.py
 !/test/test_vehicle_collision.py
