@@ -277,6 +277,9 @@ def axle_data(model, data, tyres, suspension):
             curve = lut(data, tyre.get("D" + axis.upper() + "_CURVE"))
             if curve and all(x >= 0 and y >= 0 for x, y in curve):
                 model[axle + "_tyre_curve_" + axis] = curve
+        camber_curve = lut(data, tyre.get("DCAMBER_LUT"))
+        if camber_curve and all(value >= 0 for _, value in camber_curve):
+            model[axle + "_tyre_camber_curve"] = camber_curve
         curve = lut(data, thermal.get("PERFORMANCE_CURVE"))
         if curve and all(y >= 0 for _, y in curve):
             model[axle + "_tyre_temp_curve"] = curve
@@ -399,6 +402,13 @@ def map_value(data, spec, front_height, rear_height):
     return sample(heights, rear_height)
 
 
+def mapped_wing_areas(spec, speed):
+    cl, cd, balance, lift_curve, drag_curve, balance_curve = spec
+    lift = cl * sample(lift_curve, speed, 1.)
+    share = balance + sample(balance_curve, speed)
+    return cd * sample(drag_curve, speed, 1.), lift * share, lift * (1-share)
+
+
 def aero_data(model, data, aero, car, suspension):
     """Evaluate horizontal aero at static ride height and retain vertical-fin yaw curves."""
     length = model.get("wheelbase_m")
@@ -446,6 +456,7 @@ def aero_data(model, data, aero, car, suspension):
     # Each wing contributes drag, downforce and its moment about the wheelbase.
     drag = front_lift = rear_lift = 0.0
     maps = []
+    yaw_maps = []
     found = False
     for key, wing in aero.items():
         if not key.startswith("WING_") or not key[5:].isdigit():
@@ -464,6 +475,14 @@ def aero_data(model, data, aero, car, suspension):
                     for name in ("CL", "CD", "BALANCE")
                 ]
                 maps.append((base_cl, base_cd, front, *speed_curves))
+                yaw_curves = [lut(data, mapping.get("MAP_YAW_" + name)) for name in ("CL", "CD", "BALANCE")]
+                angles = sorted({x for curve in yaw_curves for x, _ in curve})
+                if angles:
+                    speeds = sorted({0.} | {x for curve in speed_curves for x, _ in curve if x >= 0})
+                    speed_table = [(speed, *mapped_wing_areas(maps[-1], speed)) for speed in speeds]
+                    yaw_maps.append(dict(speed=speed_table, yaw=[
+                        (x, sample(yaw_curves[0], x, 1.), sample(yaw_curves[1], x, 1.), sample(yaw_curves[2], x))
+                        for x in angles]))
                 found = True
                 continue
         area = scalar(wing, "CHORD", 0.0) * scalar(wing, "SPAN", 0.0)
@@ -492,18 +511,19 @@ def aero_data(model, data, aero, car, suspension):
         found = True
     if not found:
         return
+    if yaw_maps:
+        model["aero_yaw_maps"] = yaw_maps
     speeds = {0.0}
     for _cl, _cd, _front, *curves in maps:
         speeds.update(x for curve in curves for x, _ in curve if x >= 0)
     table = []
     for speed in sorted(speeds):
         d, f, r = drag, front_lift, rear_lift
-        for cl, cd, balance, lift_curve, drag_curve, balance_curve in maps:
-            lift = cl * sample(lift_curve, speed, 1.0)
-            share = balance + sample(balance_curve, speed)
-            d += cd * sample(drag_curve, speed, 1.0)
-            f += lift * share
-            r += lift * (1 - share)
+        for mapped in maps:
+            wing_drag, wing_front, wing_rear = mapped_wing_areas(mapped, speed)
+            d += wing_drag
+            f += wing_front
+            r += wing_rear
         table.append((speed, max(0.0, d), f, r))
     model["drag_area_m2"], model["front_lift_area_m2"], model["rear_lift_area_m2"] = (
         table[0][1:]

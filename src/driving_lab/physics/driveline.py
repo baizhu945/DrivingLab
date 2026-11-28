@@ -52,7 +52,9 @@ class Driveline:
 
     def __init__(self, data, engine, drive, params):
         self.curve = lut(data, engine["HEADER"]["POWER_CURVE"])
-        if len(self.curve) < 2 or self.curve[0][0] < 0 or not any(t > 0 for _, t in self.curve):
+        # A zero-torque engine map is valid on cars driven by separate wheel motors.
+        # Treating an authored zero map as missing would enable nominal throttle thrust.
+        if len(self.curve) < 2 or self.curve[0][0] < 0:
             raise ValueError("Missing usable engine torque curve")
         engine_data = engine["ENGINE_DATA"]
         self.idle = required(engine_data, "MINIMUM", 1)

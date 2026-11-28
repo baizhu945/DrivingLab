@@ -88,6 +88,11 @@ apps/
 
 ## 车辆物理与动画
 
+车辆可以同时使用标准传动系统和 Lua 施加的电机扭矩。若 `engine.ini` 引用的有效曲线在所有转速下均为零，标准发动机驱动扭矩为零，脚本电机仍按各轮指令输出。车辆脚本可以通过共享事件发送数值、布尔值、数组或具名字段表，插件可订阅这些事件核对控制模式和动力输出。
+
+侧滑时，模拟器读取气动图中的 `MAP_YAW_CL`、`MAP_YAW_CD` 和 `MAP_YAW_BALANCE`。车胎声明了 `DCAMBER_LUT` 时，按外倾角与侧向受力方向查询抓地修正。与本地会话匹配时还会读取 `race.ini` 的 `[CAR_0] BALLAST`（千克），作为组合重心处的附加质量。
+
+
 - 在驾驶舱中，方向盘跟随实际手轮输入。前轮围绕车模的转向枢轴转动，四轮按各自的物理转速滚动或抱死。外部视角也使用相同状态。模型需要提供可识别的独立方向盘和车轮节点；合成单个静态网格的部件无法单独转动。
 - 有解包数据时，模拟器读取质量和惯量、悬架硬点、制动容量、轮胎和气动曲线。可识别的转向连杆通过几何关系计算左右轮角。纵向和侧向滑移共用轮胎的附着能力。轮胎模型会读取外倾、负载半径、惯量、胎压与温度参数，分别计算胎面和胎芯温度。缺少参数时使用近似值。
 - 赛道有物理网格和 `data/surfaces.ini` 时，每个轮胎在所在路面采样高度、坡度与附着系数。赛道没有可匹配路面时，使用 AI 线高程和默认附着。
@@ -169,5 +174,5 @@ nix-shell --run '"$DRIVING_LAB_PYTHON" -m unittest discover -s test'
 用 Nix 构建 Windows x64 安装包：
 
 ```sh
-nix-shell packaging/windows/shell.nix --run 'python3 packaging/windows/build.py --output DrivingLab-0.2.1-windows-x64-setup.exe'
+nix-shell packaging/windows/shell.nix --run 'python3 packaging/windows/build.py --output DrivingLab-0.2.2-windows-x64-setup.exe'
 ```

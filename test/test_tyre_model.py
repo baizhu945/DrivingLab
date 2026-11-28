@@ -6,6 +6,21 @@ from driving_lab.physics.vehicle import GRAVITY, Vehicle
 
 
 class ContactTests(unittest.TestCase):
+    def test_camber_grip_changes_with_corner_direction_and_wheel_side(self):
+        cfg = {"front_static_camber_deg": -4, "front_tyre_peak_angle_deg": 7,
+               "front_tyre_camber_curve": [[-4, .8], [0, 1], [4, 1.2]]}
+        def front_forces(lateral):
+            car = Vehicle(cfg, dt=.001)
+            car.u, car.v = 12., lateral
+            return [abs(f) for f in car.step(0,0,0)["wheel_lateral_force_n"][:2]]
+
+        left, right = front_forces(2.)
+        self.assertLess(left, right)
+        opposite = front_forces(-2.)
+        self.assertAlmostEqual(left, opposite[1])
+        self.assertAlmostEqual(right, opposite[0])
+        self.assertAlmostEqual(left/right, .8/1.2)
+
     def test_standing_steering_ackermann_and_reset(self):
         vehicle = Vehicle()
         state = vehicle.step(150, 0, 0)

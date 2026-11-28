@@ -70,6 +70,7 @@ class AxleTyre:
     combined_shape: float
     combined_brake_mult: float
     combined_load_gain: float
+    camber_curve: tuple
 
     @classmethod
     def from_parameters(cls, p, axle, nominal_load):
@@ -94,7 +95,8 @@ class AxleTyre:
                    get("pressure_rolling_coefficient_per_psi"), get("tyre_aligning_scale"),
                    get("tyre_falloff_speed"), get("tyre_dropoff_gain"), get("tyre_dropoff_exponent"),
                    get("tyre_flex_gain"), get("tyre_pressure_flex_gain"), get("tyre_combined_exponent"),
-                   get("tyre_combined_shape"), get("tyre_combined_brake_mult"), get("tyre_combined_load_gain"))
+                   get("tyre_combined_shape"), get("tyre_combined_brake_mult"), get("tyre_combined_load_gain"),
+                   get("tyre_camber_curve"))
 
     def pressure(self, temperature, ambient):
         if self.cold_pressure <= 0:

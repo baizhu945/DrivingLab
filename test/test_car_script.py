@@ -4,17 +4,24 @@ import math
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from driving_lab.main import Simulation
 from driving_lab.inputs.controls import CSVDriver
 
 
 class CarScriptTests(unittest.TestCase):
-    def create_session(self, script):
+    def create_session(self, script, engine_curve=None):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         data = root / "data"
         data.mkdir()
         (data / "script.lua").write_text(script)
+        if engine_curve is not None:
+            (data / "engine.ini").write_text("[HEADER]\nPOWER_CURVE=engine.lut\n"
+                "[ENGINE_DATA]\nMINIMUM=500\nLIMITER=6000\nINERTIA=.2\n")
+            (data / "engine.lut").write_text(engine_curve)
+            (data / "drivetrain.ini").write_text("[TRACTION]\nTYPE=RWD\n[GEARS]\n"
+                "COUNT=1\nGEAR_R=-1\nGEAR_1=1\nFINAL=1\n")
         (data / "settings.ini").write_text("[MOTOR]\nDEMAND=60\n")
         (data / "motor.lua").write_text("return ac.INIConfig.carData(0, 'settings.ini'):get('MOTOR','DEMAND',0)")
         args = SimpleNamespace(hz=100, track_dir=None, mesh=root/"car.kn5", vehicle_config=None,
@@ -55,6 +62,43 @@ class CarScriptTests(unittest.TestCase):
         self.assertEqual(sim.state.speed_kmh, 0)
         self.assertFalse(sim.car_script.events)
         self.assertIsNone(sim.car_script.message)
+
+    def test_scripted_wheel_torque_and_authored_engine_maps(self):
+        script = """
+            function script.update(dt)
+              ac.addElectricTorque(ac.Wheel.FrontRight, 12, true)
+            end
+        """
+        command = dict(steer_deg=0., throttle=1., brake=0., gear=1)
+        for curve, rear in (("0|0\n6000|0\n", 0.), ("0|40\n6000|40\n", 20.)):
+            with self.subTest(curve=curve):
+                sim = self.create_session(script, curve)
+                self.assertIsNotNone(sim.driveline)
+                with patch.object(sim.vehicle, "step", wraps=sim.vehicle.step) as apply:
+                    sim.step(command)
+                self.assertEqual(apply.call_args.kwargs["wheel_torques"], (0., 12., rear, rear))
+        sim = self.create_session(script, "incomplete")
+        self.assertIsNone(sim.driveline)
+        with patch.object(sim.vehicle, "step", wraps=sim.vehicle.step) as apply:
+            sim.step(command)
+        self.assertGreater(sum(apply.call_args.kwargs["wheel_torques"]), 12.)
+
+    def test_scalar_array_and_empty_telemetry_events(self):
+        sim = self.create_session("""
+            function script.update(dt)
+              local a = {8, 9, 10}
+              ac.broadcastSharedEvent('array', a)
+              a[1]=99
+              ac.broadcastSharedEvent('zero', 0)
+              ac.broadcastSharedEvent('off', false)
+              ac.broadcastSharedEvent('empty', nil)
+              ac.broadcastSharedEvent('invalid', math.huge)
+              ac.broadcastSharedEvent('channels', {[0]=2, [3]=5})
+            end
+        """)
+        sim.step(dict(steer_deg=0., throttle=0., brake=1.))
+        self.assertEqual(sim.observation['script_events'], {
+            'array': [8,9,10], 'zero': 0, 'off': False, 'empty': None, 'channels': {0:2, 3:5}})
 
     def test_physics_and_public_wheel_angle_units_and_pressure(self):
         sim = self.create_session("""

@@ -94,6 +94,37 @@ class CollisionSessionTests(unittest.TestCase):
             np.testing.assert_allclose([recorded.state.position_ac_world_x_m, recorded.state.position_ac_world_z_m],
                                        [8,-13], atol=1e-8)
 
+    def test_session_ballast_is_added_once_and_reported_to_the_car_script(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        car, track, user_library = root/"coupe", root/"circuit", root/"library"
+        (car/"data").mkdir(parents=True)
+        track.mkdir()
+        user_library.mkdir()
+        (car/"data/script.lua").write_text("""
+            function script.update(dt)
+                ac.broadcastSharedEvent('weight', {ballast=car.ballast})
+            end
+        """)
+        race = user_library/"race.ini"
+        args = SimpleNamespace(hz=120, track_dir=track, mesh=car/"coupe.kn5",
+                               vehicle_config={"mass_kg": 400}, csv=None, headless=True,
+                               controller=None, external=None, seconds=1, heading=None,
+                               spawn="grid", library_root=user_library)
+        for circuit, value, expected in (("circuit", "12.5", 12.5), ("other", "12.5", 0.),
+                                         ("circuit", "nan", 0.), ("circuit", "-15", 0.)):
+            with self.subTest(circuit=circuit, value=value):
+                race.write_text(f"[RACE]\nMODEL=coupe\nTRACK={circuit}\n[CAR_0]\nBALLAST={value}")
+                with patch("driving_lab.main.Track", return_value=Track()):
+                    sim = Simulation(args)
+                try:
+                    sim.reset()
+                    obs = sim.step(dict(steer_deg=0., throttle=0., brake=1.))
+                    self.assertEqual(sim.vehicle.parameters.mass_kg, 400 + expected)
+                    self.assertEqual(obs["ballast_kg"], expected)
+                    self.assertEqual(sim.car_script.events["weight"]["ballast"], expected)
+                finally:
+                    sim.close()
+
     def test_script_receives_velocity_at_the_chassis_reference(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (root / "data").mkdir()

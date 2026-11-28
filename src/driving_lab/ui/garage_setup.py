@@ -105,6 +105,14 @@ def vehicle_configuration(car_dir, config=None):
                 model.pop(f"{axle}_tyre_curve_{axis}", None)
             if "friction_coefficient" in explicit:
                 model.pop(mu, None)
+    if "aero_yaw_maps" in model and "aero_yaw_maps" not in explicit:
+        # A user-supplied absolute area overrides the yaw response on that axis.
+        if "aero_speed_curve" in explicit:
+            model.pop("aero_yaw_maps")
+        else:
+            area_fields = ("drag_area_m2", "front_lift_area_m2", "rear_lift_area_m2")
+            for wing in model["aero_yaw_maps"]:
+                wing["enabled"] = [key not in explicit for key in area_fields]
     if model.get("aero_speed_curve") and "aero_speed_curve" not in explicit:
         fields = ("drag_area_m2", "front_lift_area_m2", "rear_lift_area_m2")
         model["aero_speed_curve"] = [

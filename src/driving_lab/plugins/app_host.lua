@@ -182,8 +182,8 @@ function actions.init(fields)
 end
 function actions.update(dt,fields,events)
   frame(dt,fields)
-  for name,data in pairs(events) do
-    for _,callback in ipairs(subscriptions[name] or {}) do callback(data,carID,'car_script',0) end
+  for _,event in ipairs(events) do
+    for _,callback in ipairs(subscriptions[event.name] or {}) do callback(event.payload,carID,'car_script',0) end
   end
   if script.update then script.update(dt) end
 end

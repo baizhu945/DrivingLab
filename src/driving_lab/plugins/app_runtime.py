@@ -188,7 +188,8 @@ class LuaApp:
 
     @staticmethod
     def _car_fields(state, ground):
-        return dict(index=0, speedKmh=state.speed_kmh, steer=-state.steering_angle_deg,
+        return dict(index=0, ballast=getattr(state, "ballast_kg", 0.),
+                    speedKmh=state.speed_kmh, steer=-state.steering_angle_deg,
                     gas=state.throttle_pct / 100, brake=state.brake_pct / 100,
                     clutch=state.clutch_pct / 100, gear=getattr(state, "transmission_gear", state.gear),
                     rpm=getattr(state, "engine_rpm", 0.),
@@ -207,7 +208,8 @@ class LuaApp:
 
     def update(self, state, dt, events, ground=0.):
         car = self.vm.table_from(self._car_fields(state, ground), recursive=True)
-        self._invoke("update", dt, car, self.vm.table_from(events, recursive=True))
+        packets = [{"name": name, "payload": payload} for name, payload in events.items()]
+        self._invoke("update", dt, car, self.vm.table_from(packets, recursive=True))
 
     def window(self, callback, dt=0., action=None, text_values=None):
         rows = self._invoke("window", callback, dt, action, self.vm.table_from(text_values or {}))

@@ -28,6 +28,17 @@ class AppRuntimeTests(unittest.TestCase):
         self.addCleanup(app.close)
         return app
 
+    def test_shared_events_keep_scalar_sequence_and_nil_payloads(self):
+        app = self.start("""
+            local sum=0
+            ac.onSharedEvent('mode',function(v) assert(type(v)=='number');sum=sum+v end)
+            ac.onSharedEvent('loads',function(v) assert(#v==3);sum=sum+v[1]+v[3] end)
+            ac.onSharedEvent('empty',function(v) assert(v==nil);sum=sum+1 end)
+            function script.windowMain() ui.text(tostring(sum)) end
+        """)
+        app.update(self.state, .01, {'mode': 4, 'loads': [7, 2, 3], 'empty': None})
+        self.assertEqual(app.window("windowMain")[0]["label"], "15")
+
     def test_event_button_and_release(self):
         (self.package / "formatting.lua").write_text("return function(v) return 'sample '..v end")
         app = self.start("""

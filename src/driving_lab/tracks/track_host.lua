@@ -155,6 +155,7 @@ local function dispatch(op,frame,dt)
   end
   if frame then
     car.position,car.timestamp,car.speedKmh=frame.position,frame.time*1000,frame.speed
+    car.ballast=frame.ballast
     car.transform.position=frame.chassis
     car.look,car.side,car.up=frame.look,frame.side,frame.up
     car.lapCount=frame.number

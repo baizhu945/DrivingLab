@@ -36,14 +36,26 @@ local function zero_only(value)
 end
 ac.setExtraTorque, ac.setDifferentialPower = zero_only, zero_only
 ac.setDifferentialCoast, ac.setDifferentialPreload = zero_only, zero_only
+local function scalar(value)
+  return finite(value) or type(value)=='boolean' or (type(value)=='string' and #value<=4096)
+end
 function ac.broadcastSharedEvent(name, data)
-  if type(name) ~= 'string' or type(data) ~= 'table' then return end
-  local packet, count = {}, 0
-  for k,v in pairs(data) do
-    if type(k)=='string' and #k<=128 and finite(v) then packet[k]=v; count=count+1 end
-    if count>=256 then break end
+  if type(name)~='string' then return end
+  if type(data)=='table' then
+    local packet, count = {}, 0
+    for k,v in pairs(data) do
+      local key = (type(k)=='string' and #k<=128) or math.type(k)=='integer'
+      if key and scalar(v) then
+        packet[k]=v; count=count+1
+        if count>=256 then break end
+      end
+    end
+    data=packet
+  elseif data~=nil and not scalar(data) then
+    return
   end
-  events[name] = packet
+  -- A nil payload is still an event and should reach Lua subscribers.
+  events[name]={payload=data}
 end
 function ac.INIConfig.carData(index, name)
   assert(index == 0, 'only the player car is available')

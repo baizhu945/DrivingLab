@@ -2,7 +2,7 @@
 import math
 from pathlib import Path
 
-from lupa.lua54 import LuaError, LuaRuntime
+from lupa.lua54 import LuaError, LuaRuntime, lua_type
 
 from driving_lab.ui.garage_setup import read_ini
 
@@ -25,6 +25,16 @@ def public_wheels(state):
                          fx=-(fx*cs+fy*sn), fy=fy*cs-fx*sn, mz=state.wheel_aligning_torque_nm[i],
                          surfaceGrip=state.surface_grip[i])
     return result
+
+
+def shared_payload(value):
+    """Keep sequential packets as arrays and preserve named or sparse table keys."""
+    if lua_type(value) != "table":
+        return value
+    packet = dict(value.items())
+    if packet and all(i in packet for i in range(1, len(packet) + 1)):
+        return [packet[i] for i in range(1, len(packet) + 1)]
+    return packet
 
 
 def read_package(data_dir):
@@ -75,7 +85,7 @@ class CarScript:
         sn, cs = math.sin(state.heading), math.cos(state.heading)
         def vec(x, y, z):
             return dict(x=x, y=y, z=z)
-        car = dict(steer=-steer, gas=gas, brake=brake, gear=gear, brakeBias=p.brake_front_fraction,
+        car = dict(steer=-steer, gas=gas, brake=brake, gear=gear, ballast=getattr(state, "ballast_kg", 0.), brakeBias=p.brake_front_fraction,
                    isInPit=in_pit, speedKmh=state.speed_kmh, wheels=public_wheels(state),
                    extraA=bool(command.get("extra_a")), extraC=bool(command.get("extra_c")),
                    extraD=bool(command.get("extra_d")))
@@ -116,7 +126,7 @@ class CarScript:
             output = self.advance(self.vm.table_from(frame, recursive=True), initializing)
             msg = output.message
             self.message = (str(msg.title)[:160], str(msg.text)[:1024], msg.kind == "illegal") if msg else None
-            self.events = {name: dict(packet.items()) for name, packet in output.events.items()}
+            self.events = {name: shared_payload(event.payload) for name, event in output.events.items()}
             self.controller_inputs = dict(output.controllerInputs.items())
             self.wheel_torques = tuple(output.torques[i] for i in range(4))
             self.engine_disconnected = bool(output.disconnected)

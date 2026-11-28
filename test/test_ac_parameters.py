@@ -4,9 +4,12 @@ import json
 import math
 import tempfile
 import unittest
+
+import numpy as np
 from pathlib import Path
 
 from driving_lab.physics.ac_parameters import linkage_curve, lut, map_value, sample
+from driving_lab.physics.vehicle import Parameters
 from driving_lab.ui.garage_setup import vehicle_configuration
 
 
@@ -174,6 +177,27 @@ class AcParameterTests(unittest.TestCase):
             self.assertEqual(model["front_tyre_pressure_loss_per_psi"], 0.012)
             self.assertEqual(model["front_pressure_rolling_coefficient_per_psi"], .0005)
             self.assertEqual(model["front_tyre_speed_sensitivity_s_per_m"], 0.002)
+
+    def test_only_mapped_wing_responds_to_wind_yaw(self):
+        self.write("car.ini", "[RIDE]\nPICKUP_FRONT_HEIGHT=-.1\nPICKUP_REAR_HEIGHT=-.1")
+        self.write("suspensions.ini", "[BASIC]\nWHEELBASE=2\nCG_LOCATION=.5\n"
+                   "[FRONT]\nBASEY=0\nTRACK=2\n[REAR]\nBASEY=0\nTRACK=2")
+        self.write("tyres.ini", "[FRONT]\nRADIUS=.3\n[REAR]\nRADIUS=.3")
+        self.write("area.lut", ".1 .3\n.1 2 2\n.3 2 2")
+        self.write("balance.lut", ".1 .3\n.1 .4 .4\n.3 .4 .4")
+        self.write("aero.ini", "[WING_0]\n[MAP_0]\nMAP_CL_RH=area.lut\nMAP_CD_RH=area.lut\n"
+                   "MAP_BALANCE_RH=balance.lut\nMAP_SPEED_CL=(0=.2|80=1)\n"
+                   "MAP_YAW_CD=(-10=1|0=1|10=1.1)\nMAP_YAW_CL=(-10=1|0=1|10=.5)\n"
+                   "MAP_YAW_BALANCE=(-10=0|0=0|10=.1)\n"
+                   "[WING_1]\nCHORD=1\nSPAN=1\nLUT_AOA_CD=(0=.4)\nLUT_AOA_CL=(0=.2)")
+        raw = vehicle_configuration(self.root)
+        params = Parameters.from_config(raw)
+        self.assertEqual(len(params.aero_yaw_maps), 1)
+        for speed, angle, expected in ((80, 0, (2.4,.9,1.3)), (80, 10, (2.6,.6,.6)),
+                                       (80, -10, (2.4,.9,1.3)), (40, 10, (2.6,.4,.4))):
+            np.testing.assert_allclose(params.aero_areas(speed, angle), expected)
+        params = Parameters.from_config(vehicle_configuration(self.root, {"drag_area_m2": .8}))
+        np.testing.assert_allclose(params.aero_areas(80, 10), (.8,.6,.6))
 
     def test_wing_and_two_dimensional_map(self):
         self.write("car.ini", "[RIDE]\nPICKUP_FRONT_HEIGHT=-.1\nPICKUP_REAR_HEIGHT=-.1")

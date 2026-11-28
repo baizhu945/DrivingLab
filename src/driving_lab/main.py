@@ -16,10 +16,10 @@ from driving_lab.inputs.controls import CSVDriver, ExternalDriver, PythonDriver
 from driving_lab.content.kn5 import load_kn5
 from driving_lab.tracks.lap_timing import DeclaredPenalties, LapTiming
 from driving_lab.plugins.session_apps import SessionApps
-from driving_lab.session_conditions import Conditions, matched_race, selected_skin
+from driving_lab.session_conditions import Conditions, matched_race, number, selected_skin
 from driving_lab.tracks.track_rules import TrackRules
 from driving_lab.tracks.track import Track
-from driving_lab.physics.vehicle import GRAVITY, Vehicle
+from driving_lab.physics.vehicle import GRAVITY, Parameters, Vehicle
 from driving_lab.physics.vehicle_collision import CollisionBody
 
 
@@ -44,7 +44,13 @@ class Simulation:
             if not self.car_mesh:
                 raise ValueError(f"车辆模型中没有可绘制的静态网格：{args.mesh.name}")
         from driving_lab.ui.garage_setup import read_ini, vehicle_configuration
-        self.vehicle = Vehicle(config=vehicle_configuration(car_dir, args.vehicle_config), dt=self.dt)
+        model = vehicle_configuration(car_dir, args.vehicle_config)
+        self.ballast_kg = number(race.get("CAR_0", {}), "BALLAST", 0., math.inf) or 0.
+        if self.ballast_kg:
+            # A session mass penalty has no declared mounting point. Place it at
+            # the combined CG, preserving the authored balance and yaw inertia.
+            model["mass_kg"] = model.get("mass_kg", Parameters.mass_kg) + self.ballast_kg
+        self.vehicle = Vehicle(config=model, dt=self.dt)
         p = self.vehicle.parameters
         self.chassis_cg = np.array((p.cg_offset_left_m, p.cg_offset_up_m, p.cg_offset_forward_m))
         basic = read_ini(car_dir / "data/car.ini").get("BASIC", {}) if car_dir else {}
@@ -157,6 +163,7 @@ class Simulation:
 
     def observe(self):
         s = self.state
+        s.ballast_kg = self.ballast_kg
         progress = self.track.progress(s.x, s.z)
         grip, gradient, heights, normals, s.wheel_surface_sounds = self.track.wheel_contacts(
             s, self.vehicle.parameters, with_sound=True)

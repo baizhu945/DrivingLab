@@ -219,6 +219,7 @@ class TrackRules:
         visual = [getattr(state, f"position_ac_world_{axis}_m", fallback)
                   for axis, fallback in zip("xyz", self._origin)]
         return dict(position=vector(visual), chassis=vector(self._origin), time=state.time_s,
+                    ballast=getattr(state, "ballast_kg", 0.),
                     side=vector(self._axes[0]), up=vector(self._axes[1]), look=vector(self._axes[2]),
                     speed=state.speed_kmh, heading=state.heading, number=getattr(state,"lap",self._lap_number),
                     steering=getattr(state, "wheel_steer_rad", (0.,)*4),

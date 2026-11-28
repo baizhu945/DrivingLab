@@ -60,6 +60,44 @@ class VerticalFin:
 
 
 @dataclass(frozen=True)
+class AeroYawMap:
+    """An individual mapped wing's speed-dependent areas and yaw corrections."""
+    speed: tuple
+    yaw: tuple
+    enabled: tuple
+
+    @classmethod
+    def from_config(cls, spec):
+        if not isinstance(spec, Mapping):
+            raise ValueError("Expected a wing yaw configuration object")
+        try:
+            curves = [tuple(tuple(float(x) for x in row) for row in spec[name])
+                      for name in ("speed", "yaw")]
+            enabled = tuple(spec.get("enabled", (True, True, True)))
+        except (TypeError, ValueError, KeyError) as error:
+            raise ValueError("Invalid wing yaw map") from error
+        for curve in curves:
+            if (not curve or any(len(row) != 4 or not all(map(math.isfinite, row)) for row in curve)
+                    or any(a[0] >= b[0] for a, b in zip(curve, curve[1:]))):
+                raise ValueError("Invalid wing yaw map")
+        if len(enabled) != 3 or not all(isinstance(x, bool) for x in enabled):
+            raise ValueError("Expected three Boolean drag/front/rear yaw switches")
+        if any(row[0] < 0 or row[1] < 0 for row in curves[0]) or any(row[2] < 0 for row in curves[1]):
+            raise ValueError("Wing speed, drag area and drag multiplier must be nonnegative")
+        return cls(*curves, enabled)
+
+    def delta(self, speed, yaw):
+        # Balance is an addition to the front fraction. Moving the pressure centre
+        # transfers lift between axles without creating any net vertical force.
+        drag, front, rear = sample(self.speed, speed)
+        lift_mult, drag_mult, balance_shift = sample(self.yaw, yaw)
+        transferred = (front + rear) * lift_mult * balance_shift
+        return (drag * (drag_mult-1) if self.enabled[0] else 0.,
+                front * (lift_mult-1) + transferred if self.enabled[1] else 0.,
+                rear * (lift_mult-1) - transferred if self.enabled[2] else 0.)
+
+
+@dataclass(frozen=True)
 class Parameters:
     """Explicit nominal parameters; SI units unless stated otherwise."""
 
@@ -174,12 +212,25 @@ class Parameters:
     steering_curve: tuple = ()
     aero_speed_curve: tuple = ()
     aero_fins: tuple = ()
+    aero_yaw_maps: tuple = ()
     front_tyre_curve_x: tuple = ()
     front_tyre_curve_y: tuple = ()
     rear_tyre_curve_x: tuple = ()
     rear_tyre_curve_y: tuple = ()
+    front_tyre_camber_curve: tuple = ()
+    rear_tyre_camber_curve: tuple = ()
     front_tyre_temp_curve: tuple = ()
     rear_tyre_temp_curve: tuple = ()
+
+    def aero_areas(self, speed_kmh, wind_yaw_deg):
+        drag, front, rear = (sample(self.aero_speed_curve, speed_kmh) if self.aero_speed_curve else
+                             (self.drag_area_m2, self.front_lift_area_m2, self.rear_lift_area_m2))
+        for wing in self.aero_yaw_maps:
+            d, f, r = wing.delta(speed_kmh, wind_yaw_deg)
+            drag += d
+            front += f
+            rear += r
+        return max(0., drag), front, rear
 
     def cg_plan_offset(self, heading):
         sn, cs = math.sin(heading), math.cos(heading)
@@ -201,7 +252,11 @@ class Parameters:
                 raise ValueError("Unknown generic parameter(s): " + ", ".join(sorted(unknown)))
             values = {}
             for key, value in config.items():
-                if key == "aero_fins":
+                if key == "aero_yaw_maps":
+                    if not isinstance(value, (list, tuple)):
+                        raise ValueError("Expected a list of wind yaw maps")
+                    values[key] = tuple(AeroYawMap.from_config(spec) for spec in value)
+                elif key == "aero_fins":
                     if not isinstance(value, (list, tuple)):
                         raise ValueError("Expected a list of fin configuration objects")
                     values[key] = tuple(VerticalFin.from_config(spec) for spec in value)
@@ -218,8 +273,8 @@ class Parameters:
 
     def validate(self) -> None:
         for key, value in asdict(self).items():
-            if key == "aero_fins":
-                continue  # Each fin's geometry and coefficient table were checked on input.
+            if key in ("aero_fins", "aero_yaw_maps"):
+                continue  # Nested aerodynamic configurations were checked on input.
             if isinstance(value, tuple):
                 columns = {"steering_curve": 3, "steering_camber_curve": 3, "aero_speed_curve": 4}.get(key, 2)
                 if any(len(row) != columns or not all(map(math.isfinite, row)) for row in value):
@@ -396,9 +451,8 @@ class Vehicle:
         air_u = self.u - wind_x*sn - wind_z*cs
         air_v = self.v - wind_x*cs + wind_z*sn
         air_speed = math.hypot(air_u, air_v)
-        aero = (sample(p.aero_speed_curve, 3.6 * air_speed) if p.aero_speed_curve else
-                (p.drag_area_m2, p.front_lift_area_m2, p.rear_lift_area_m2))
-        drag_area, lift_front, lift_rear = aero
+        wind_yaw = math.degrees(math.atan2(air_v, air_u)) if p.aero_yaw_maps else 0.
+        drag_area, lift_front, lift_rear = p.aero_areas(3.6 * air_speed, wind_yaw)
         q = .5 * self.air_density * air_u**2
         grade, crossfall = self.road_gradient
         weight = p.mass_kg * GRAVITY / math.sqrt(1 + grade**2 + crossfall**2)
@@ -459,6 +513,11 @@ class Vehicle:
             # Camber thrust acts immediately, separately from the relaxed slip angle.
             camber = self.wheel_camber_rad[i] * (1 if i % 2 == 0 else -1)
             tangent = math.tan(slip) + tyre.camber_gain * math.sin(camber) * min(1., abs(roll))
+            if tyre.camber_curve:
+                # The loaded side of a tilted contact patch swaps on reversal of
+                # lateral thrust. Camber is already expressed in the car-left frame.
+                signed_inclination = -math.copysign(1., tangent) * math.degrees(camber)
+                cap_y *= sample(tyre.camber_curve, signed_inclination)[0]
             bias = p.brake_front_fraction if axle == 0 else 1-p.brake_front_fraction
             # The circumference determines tread speed and slip. Radial deflection
             # shortens the lever through which the same patch force spins the hub.
