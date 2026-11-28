@@ -98,12 +98,14 @@ class AxleTyre:
                    get("tyre_combined_shape"), get("tyre_combined_brake_mult"), get("tyre_combined_load_gain"),
                    get("tyre_camber_curve"))
 
-    def pressure(self, temperature, ambient):
+    def pressure(self, temperature, ambient, air_density=None):
         if self.cold_pressure <= 0:
             return 0.
-        atmospheric_psi = 14.696
-        return ((self.cold_pressure + atmospheric_psi) * (temperature+273.15) / (ambient+273.15)
-                - atmospheric_psi)
+        # Gauge pressure is relative to the local atmosphere. Use the session's
+        # density and dry-air gas constant to recover it at the cold temperature.
+        ambient_k = ambient + 273.15
+        atmospheric_psi = 14.696 if air_density is None else air_density * 287.05 * ambient_k / 6894.757
+        return self.cold_pressure + (self.cold_pressure+atmospheric_psi) * (temperature-ambient) / ambient_k
 
     def aligning_torque(self, fy, roll, nominal, loaded_radius, normalized_slip):
         # In a sticking brush patch the resultant acts one third of the half

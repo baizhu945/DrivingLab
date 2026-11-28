@@ -423,6 +423,15 @@ def compound_suffix(tyres):
 def axle_data(model, data, tyres, suspension):
     suffix = compound_suffix(tyres)
     rr = []
+    front = tyres.get("FRONT"+suffix, tyres.get("FRONT", {}))
+    model_name = front.get("SHORT_NAME") or front.get("NAME")
+    if model_name:
+        model["tyre_compound_short_name"] = model_name
+    if scalar(tyres.get("VIRTUALKM", {}), "USE_LOAD") == 1:
+        model["tyre_wear_use_load"] = 1
+    spread = scalar(tyres.get("ADDITIONAL1", {}), "CAMBER_TEMP_SPREAD_K")
+    if spread is not None and spread >= 0:
+        model["tyre_camber_temperature_spread"] = spread
     temp_ratio = scalar(tyres.get("_EXTENSION", {}), "PRACTICAL_TEMP_RATIO")
     if temp_ratio is not None and 0 <= temp_ratio <= 1:
         model["tyre_surface_grip_temperature_fraction"] = temp_ratio
@@ -483,7 +492,9 @@ def axle_data(model, data, tyres, suspension):
         if width > 0 and radius and radius > 0 and "FRICTION_K" in thermal and "ROLLING_K" in thermal:
             model[axle + "_tyre_tread_area_m2"] = 2 * math.pi * radius * width
             for key, field in (("FRICTION_K", "friction_heat"), ("ROLLING_K", "core_rolling_heat"),
-                               ("SURFACE_ROLLING_K", "surface_rolling_heat"), ("COOL_FACTOR", "cool_factor")):
+                               ("SURFACE_ROLLING_K", "surface_rolling_heat"), ("COOL_FACTOR", "cool_factor"),
+                               ("SURFACE_TRANSFER", "surface_transfer"), ("PATCH_TRANSFER", "patch_transfer"),
+                               ("CORE_TRANSFER", "core_transfer"), ("INTERNAL_CORE_TRANSFER", "internal_core_transfer")):
                 value = scalar(thermal, key)
                 if value is not None and value >= 0:
                     model[axle + "_tyre_" + field] = value
@@ -500,6 +511,9 @@ def axle_data(model, data, tyres, suspension):
         camber_curve = lut(data, tyre.get("DCAMBER_LUT"))
         if camber_curve and all(value >= 0 for _, value in camber_curve):
             model[axle + "_tyre_camber_curve"] = camber_curve
+        wear_curve = lut(data, tyre.get("WEAR_CURVE"))
+        if wear_curve and wear_curve[-1][0] > 0 and all(km >= 0 and grip >= 0 for km, grip in wear_curve):
+            model[axle + "_tyre_wear_curve"] = [(km, grip*.01) for km, grip in wear_curve]
         curve = lut(data, thermal.get("PERFORMANCE_CURVE"))
         if curve and all(y >= 0 for _, y in curve):
             model[axle + "_tyre_temp_curve"] = curve

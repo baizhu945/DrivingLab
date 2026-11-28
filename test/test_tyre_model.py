@@ -283,3 +283,91 @@ class ContactTests(unittest.TestCase):
         self.assertGreater(state["acceleration_body_y_g"], 0.)
         with self.assertRaises(ValueError):
             Vehicle({"aero_fins": [dict(spec, curve=[[0., float("nan"), .1]])]})
+
+
+class TyreConditionTests(unittest.TestCase):
+    def test_rotating_tread_distributes_heat_and_a_locked_spot_cools(self):
+        from driving_lab.physics.tyre_condition import TreadRing
+
+        ring = TreadRing()
+        ring.advance(0., math.tau, 5., 0., .01)
+        self.assertEqual(ring.at(1.), 0.)
+        ring.advance(.1, 0., 2., 0., .01)
+        self.assertAlmostEqual(ring.at(.1), 22.)
+        self.assertAlmostEqual(ring.at(2.), -2.)
+        ring.advance(.1, 0., 0., 1., 3.)
+        self.assertAlmostEqual(ring.at(.1), 22.*math.exp(-3.))
+
+        # Moving backward over a sector boundary deposits the same work as
+        # traversing that arc forward. Both updates conserve the mean.
+        forward, reverse = TreadRing(), TreadRing()
+        forward.advance(-.5, .9, 1., 0., .01)
+        reverse.advance(.4, -.9, 1., 0., .01)
+        points = [(i+.5)*math.tau/ring.sectors for i in range(ring.sectors)]
+        self.assertAlmostEqual(sum(forward.at(a) for a in points), 0.)
+        for angle in points:
+            self.assertAlmostEqual(forward.at(angle), reverse.at(angle))
+
+    def test_wear_sliding_load_lut_and_reset(self):
+        model = {"tyre_wear_use_load": 1,
+                 "front_tyre_wear_curve": [(0, .98), (.005, 1.), (.04, .70)],
+                 "front_wheel_inertia_kgm2": .5, "brake_force_n": 50000}
+        sim = Vehicle(model)
+        tyre = sim.tyre_conditions[0]
+        self.assertEqual(tyre.wear_increment(0., 4000, .01, 1), 0.)
+        self.assertEqual(tyre.wear_increment(5., 0, .01, 1), 0.)
+        self.assertAlmostEqual(tyre.wear_increment(5., 2000, 1., .5), .0025)
+        self.assertGreater(tyre.wear_grip(.005), tyre.wear_grip(0.))
+        self.assertLess(tyre.wear_grip(.03), tyre.wear_grip(.005))
+
+        sim.u = 12.
+        for _ in range(5):
+            state = sim.step(0., 0., 1.)
+        self.assertGreater(state["wheel_virtual_km"][0], 0.)
+        self.assertAlmostEqual(state["wheel_wear_fraction"][0], state["wheel_virtual_km"][0]/.04)
+        self.assertEqual(state["wheel_angular_speed_rad_s"][0], 0.)
+        self.assertGreater(state["wheel_normalized_slip"][0], 1.)
+        sim.reset()
+        sim.tyre_wear_rate = 0.
+        sim.u = 12.
+        self.assertEqual(sim.step(0., 0., 1.)["wheel_virtual_km"], (0.,)*4)
+
+    def test_wear_multiplier_changes_the_actual_braking_force(self):
+        model = {"front_wheel_inertia_kgm2": .5, "brake_force_n": 50000,
+                 "front_tyre_wear_curve": [[0., 1.], [2., .6]]}
+        def braking_force(km):
+            sim = Vehicle(model, dt=.001)
+            sim.u = 12.
+            sim.tyre_virtual_km[0] = km
+            return abs(sim.step(0., 0., 1.)["wheel_longitudinal_force_n"][0])
+        self.assertAlmostEqual(braking_force(2.) / braking_force(0.), .6)
+
+    def test_tread_bands_and_practical_grip_share_the_contact_source(self):
+        spec = {"front_tyre_tread_area_m2": .4, "front_tyre_surface_transfer": .02,
+                "front_tyre_core_transfer": .003, "front_tyre_internal_core_transfer": .004,
+                "front_tyre_ideal_pressure_psi": 28, "front_tyre_cold_pressure_psi": 20,
+                "front_tyre_friction_heat": .25, "front_static_camber_deg": -3,
+                "front_wheel_inertia_kgm2": .5, "brake_force_n": 50000,
+                "front_tyre_temp_curve": [(0., .5), (60., 1.), (65., 1.), (110., .8)]}
+        sim = Vehicle(spec)
+        sim.u = 16.
+        for _ in range(15):
+            state = sim.step(0., 0., 1.)
+        self.assertLess(state["wheel_inside_temperature_c"][0], state["wheel_outside_temperature_c"][0])
+        self.assertGreater(state["wheel_inside_temperature_c"][1], state["wheel_outside_temperature_c"][1])
+        for i in (0, 1):
+            core = state["wheel_temperature_c"][i]
+            mean = sum(state['wheel_'+part+'_temperature_c'][i] for part in ('inside','middle','outside'))/3.
+            self.assertAlmostEqual(mean, state["wheel_surface_temperature_c"][i])
+            self.assertGreater(state["wheel_practical_temperature_c"][i], core+.25*(mean-core))
+            self.assertGreater(state["wheel_temperature_grip"][i], .5)
+            self.assertEqual(state["wheel_optimal_temperature_c"][i], 62.5)
+            low, high = state["wheel_temperature_window_c"][i]
+            self.assertLess(low, 60.)
+            self.assertGreater(high, 65.)
+        self.assertIsNone(state["wheel_optimal_temperature_c"][3])
+
+    def test_gauge_pressure_uses_session_air_density(self):
+        tyre = Vehicle({"front_tyre_cold_pressure_psi": 18}).tyres[0]
+        self.assertAlmostEqual(tyre.pressure(20., 20., 1.1), 18.)
+        self.assertGreater(tyre.pressure(60., 20., 1.3), tyre.pressure(60., 20., 1.1))

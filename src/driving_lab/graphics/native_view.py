@@ -512,6 +512,8 @@ class View:
         self.gl = g = GL(sdl)
         self.scene_target = SceneTarget(sdl, getattr(sim.args, "render_scale", None) or 100)
         from driving_lab.ui.app_overlay import AppOverlay
+        from driving_lab.ui.tyres_overlay import TyresOverlay
+        self.tyres_overlay = TyresOverlay()
         self.apps_panel = AppOverlay(clipboard=sdl.clipboard_text)
         self.textures = Textures(g)
         self.daylight = Daylight(sdl, g, getattr(sim.args, "shadows", None) or "high")
@@ -645,7 +647,7 @@ class View:
         g.LoadMatrixf(np.ascontiguousarray(matrix.T).ctypes.data)
         return view, ground, body
 
-    def panel(self, image, x, y):
+    def panel(self, image, x, y, size=None):
         gl = self.gl
         w, h = image.size
         slot = self.panel_index
@@ -664,6 +666,8 @@ class View:
         elif previous is not image:
             gl.TexSubImage2D(0x0DE1, 0, 0, 0, w, h, 0x1908, 0x1401, image.tobytes())
         self.panel_textures[slot] = (handle, image)
+        if size is not None:
+            w, h = size
         gl.Begin(7)
         for u, v in ((0, 0), (0, 1), (1, 1), (1, 0)):
             gl.TexCoord2f(u, v)
@@ -750,6 +754,9 @@ class View:
         g.Enable(0x0BE2)
         g.BlendFunc(0x0302, 0x0303)
         g.Color4ub(255, 255, 255, 255)
+        from driving_lab.ui.tyres_overlay import bottom_layout
+        compact_tyres, (tx, ty), (hx, hy, hw, hh) = bottom_layout(w, h)
+        tyres_image = self.tyres_overlay.image(st, compact_tyres)
         keys = self.key_labels
         timing = self.sim.timing
         if self.cached_title is None:
@@ -776,8 +783,12 @@ class View:
             label(d, 14, 87, timing.rules.incidents[-1]["reason"][:46], 11, color=(255,194,110))
         elif getattr(self, "audio_notice", ""):
             label(d, 14, 87, self.audio_notice[:35], 11, color=(240,184,114))
-        self.panel(title, 12, 10)
-        if camera != "map" and len(self.center) and w > 560:
+        title_w = w * .48 if w <= 680 and h < 500 else w - 16
+        title_scale = min(1., max(.1, title_w / title.width), max(.1, (ty - 16) / title.height))
+        title_size = round(title.width * title_scale), round(title.height * title_scale)
+        self.panel(title, 8, 8, title_size)
+        show_map = camera != "map" and len(self.center) and w > 560 and h >= 390
+        if show_map:
             im = self.map_image.copy()
             d = ImageDraw.Draw(im)
             px, py = self.map_point(st.x, st.z)
@@ -797,9 +808,12 @@ class View:
             message = ("Car script unavailable · standard physics", self.sim.script_error, True)
         if message and not (help_open or calibration):
             title, description, warning = message
-            wide = w >= 880
-            space = w - 570 if wide else w - 24
-            box_width = min(420, space)
+            message_x, message_y = 16 + title_size[0], 8
+            available = (w - 212 if show_map else w - 8) - message_x
+            if available < 120:
+                message_x, message_y = 8, title_size[1] + 16
+                available = w - 16
+            box_width = max(240, min(420, available))
             lines = [s for row in description.splitlines()
                      for s in textwrap.wrap(row, max(18, box_width // 9 - 3))][:7]
             panel = Image.new("RGBA", (box_width, 34 + len(lines) * 18), (22, 23, 26, 235))
@@ -808,8 +822,12 @@ class View:
             label(d, 12, 8, title, 15, bold=True)
             for index, line in enumerate(lines):
                 label(d, 12, 30 + index * 18, line, 14)
-            self.panel(panel, 350 if wide else 12, 16 if wide else 76)
-        hud = Image.new("RGBA", (min(550, w - 12), 102), (23, 24, 27, 234))
+            message_scale = min(1., max(.1, available / box_width))
+            if message_x < tx + tyres_image.width and ty > message_y:
+                message_scale = min(message_scale, max(.1, (ty - message_y - 4) / panel.height))
+            self.panel(panel, message_x, message_y,
+                       (round(panel.width * message_scale), round(panel.height * message_scale)))
+        hud = Image.new("RGBA", (550, 102), (23, 24, 27, 234))
         d = ImageDraw.Draw(hud)
         label(d, 13, 12, f"{abs(st.speed_kmh):.0f}", 40, bold=True)
         label(d, 14, 65, "km/h", 14, color=(181, 201, 191))
@@ -843,13 +861,16 @@ class View:
         label(d, 304, 67, f"Steer {float(cmd.get('steer_deg', 0)):+.0f}°", 13)
         if getattr(st, "penalty_s", 0) > 0:
             label(d, 415, 67, f"+{st.penalty_s:g} s", 13, color=(255, 194, 110))
-        self.panel(hud, 8, h - 110)
+        self.panel(tyres_image, tx, ty)
+        self.panel(hud, hx, hy, (hw, hh))
         if w >= 820:
             if self.hint_image is None:
                 self.hint_image = Image.new("RGBA", (212, 30), (16, 24, 29, 199))
                 label(ImageDraw.Draw(self.hint_image), 9, 9,
                       f'{keys["camera"]}  Camera     {keys["help"]}  Controls', 12)
-            self.panel(self.hint_image, w - self.hint_image.width - 16, h - 42)
+            hint_x = w - self.hint_image.width - 16
+            hint_y = h - 42 if hint_x >= hx + hw + 6 else hy - self.hint_image.height - 6
+            self.panel(self.hint_image, hint_x, hint_y)
         if calibration or help_open or paused or (self.sim.use_scripted_input and not message):
             if calibration:
                 lines = [

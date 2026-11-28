@@ -36,6 +36,23 @@ class AcParameterTests(unittest.TestCase):
         self.assertEqual(model["rear_tyre_falloff_speed"], 0.)
         self.assertEqual(model["tyre_surface_grip_temperature_fraction"], .4)
 
+    def test_active_compound_imports_wear_curve_and_thermal_coefficients(self):
+        self.write("tyres.ini", "[COMPOUND_DEFAULT]\nINDEX=1\n[VIRTUALKM]\nUSE_LOAD=1\n"
+                   "[ADDITIONAL1]\nCAMBER_TEMP_SPREAD_K=1.25\n[FRONT]\nSHORT_NAME=Other\n"
+                   "[FRONT_1]\nSHORT_NAME=Prime\nWIDTH=.25\nRADIUS=.32\nWEAR_CURVE=life.lut\n"
+                   "[THERMAL_FRONT_1]\nROLLING_K=.4\nFRICTION_K=.15\nPATCH_TRANSFER=.005\n"
+                   "SURFACE_TRANSFER=.02\nCORE_TRANSFER=.003\nINTERNAL_CORE_TRANSFER=0")
+        self.write("life.lut", "0|98\n1|100\n8|75")
+        model = vehicle_configuration(self.root)
+        self.assertEqual(model["tyre_compound_short_name"], "Prime")
+        self.assertEqual(model["front_tyre_wear_curve"], [(0., .98), (1., 1.), (8., .75)])
+        self.assertEqual(model["front_tyre_patch_transfer"], .005)
+        self.assertEqual(model["front_tyre_internal_core_transfer"], 0.)
+        self.assertEqual(model["front_tyre_core_transfer"], .003)
+        self.assertEqual(model["front_tyre_surface_transfer"], .02)
+        self.assertEqual(model["tyre_camber_temperature_spread"], 1.25)
+        self.assertEqual(model["tyre_wear_use_load"], 1.)
+
     def test_vertical_fins_retain_mounting_and_angle_dependent_areas(self):
         self.write("suspensions.ini", "[BASIC]\nWHEELBASE=2.4\nCG_LOCATION=.4")
         self.write("aero.ini", "[FIN_0]\nCHORD=.5\nSPAN=2\nPOSITION=.3,.4,-1\nANGLE=2\n"

@@ -119,6 +119,25 @@ class CarScriptTests(unittest.TestCase):
         self.assertEqual(row["load"], row["publicLoad"])
         self.assertEqual(row["pressure"], 0.)
 
+    def test_car_script_reads_the_same_tread_zones_as_apps(self):
+        sim = self.create_session("""
+            function script.update(dt)
+              local p = ac.accessCarPhysics().wheels[3]
+              local w = ac.getCar(0).wheels[3]
+              assert(p.insideTemperature == w.tyreInsideTemperature)
+              assert(p.middleTemperature == w.tyreMiddleTemperature)
+              assert(p.outsideTemperature == w.tyreOutsideTemperature)
+              ac.broadcastSharedEvent('rubber', {w.tyreVirtualKM, w.tyreWear, p.coreTemperature,
+                p.insideTemperature, p.middleTemperature, p.outsideTemperature})
+            end
+        """)
+        for field, value in (("wheel_virtual_km", .76), ("wheel_wear_fraction", .12),
+                             ("wheel_temperature_c", 57.), ("wheel_inside_temperature_c", 51.),
+                             ("wheel_middle_temperature_c", 49.), ("wheel_outside_temperature_c", 47.)):
+            setattr(sim.state, field, (0., 0., 0., value))
+        sim.step(dict(steer_deg=0., throttle=0., brake=1.))
+        self.assertEqual(sim.car_script.events['rubber'], [.76, .12, 57., 51., 49., 47.])
+
     def test_display_controller_channels_are_finite_and_zero_based(self):
         sim = self.create_session("""
             function script.update(dt)

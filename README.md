@@ -80,7 +80,7 @@ apps/
 要重放实测天气，可使用 `--conditions conditions.json`。文件中的风分量是世界 X、Z 方向的有效风速，单位 km/h。太阳方向由地面指向太阳。以下示例可用于无风试验。
 
 ```json
-{"ambient_c": 18, "road_c": 25, "initial_tyre_c": 18, "grip": 1,
+{"ambient_c": 18, "road_c": 25, "initial_tyre_c": 18, "grip": 1, "tyre_wear_rate": 1,
  "wind_x_kmh": 0, "wind_z_kmh": 0, "air_density_kg_m3": 1.20}
 ```
 
@@ -105,6 +105,16 @@ apps/
 路肩从实体赛道网格取高。支持 CSP Perlin 起伏的材质还会读取赛道声明的参数，保留表面本身的法向。路面材质的力反馈振动参数与物理路面高度分别处理。车模随附的碰撞外壳和碰撞盒可与路肩表面接触，影响车身垂向速度及姿态。严重托底、翻滚、结构损坏、可移动障碍物及完整多刚体悬架仍有近似或未覆盖的部分。
 
 脚本观测可读取 `suspension_active`。动态悬架启用时，`wheel_suspension_travel_m` 表示四轮相对于静态平衡位置的行程（米，压缩为正），`wheel_load_n` 表示各轮法向载荷，`acceleration_body_z_g` 表示底盘参考点沿车身上方的加速度。CSP 插件可以通过 `car.wheels[i].suspensionTravel`、`surfaceSectionIndex` 和 `car.acceleration.y` 读取对应通道；对提供设计长度的悬架，CSP 行程使用该设计零点。
+
+## 驾驶中的 Tyres 面板
+
+左下角按车轮位置显示四条轮胎，上方是前轴。每轮的 **Core** 是胎芯温度，**O / M / I** 分别为胎面外侧、中部和内侧温度，单位为 °C。左轮标签从左到右为 **O / M / I**，右轮为 **I / M / O**。胎压使用 psi，中央显示当前配方的简称。
+
+轮胎块的颜色随当前接地区的温度和配方性能曲线变化，偏冷为蓝色，接近最佳工作温度为绿色，偏热为橙红色。过量滑移时，受影响的车轮显示 **SLIP**；行驶中制动使该轮接近停止转动时显示 **LOCK**。松刹恢复滚动后，抱死提示消退，已加热的胎面会继续散热。
+
+轮胎旁的竖条长度代表剩余寿命，绿色、黄色和红色表示当前磨耗曲线对应的抓地水平。每轮独立累计磨耗。模组的 `WEAR_CURVE` 将虚拟磨耗里程（vKM）换算为抓地倍率，因此有磨合阶段的配方可以在刚开始使用时提高抓地力。若本地会话启用了磨耗倍率，程序会读取匹配场次的 `assists.ini` 中的 `TYRE_WEAR`。可在 `--conditions` 的 JSON 中用 `tyre_wear_rate` 指定倍率，设为 0 可关闭磨耗积累。缺少有效磨耗曲线的轮胎以灰色空条显示，重开会话会换回新胎。
+
+脚本观测的车轮顺序为左前、右前、左后、右后。可读取 `wheel_temperature_c`、`wheel_inside_temperature_c`、`wheel_middle_temperature_c`、`wheel_outside_temperature_c`、`wheel_pressure_psi`、`wheel_virtual_km` 和 `wheel_wear_fraction`。CSP Lua 插件可通过 `car.wheels[i]` 读取对应的 `tyreCoreTemperature`、三区温度、`tyrePressure`、`tyreVirtualKM` 和 `tyreWear`。为兼容原版读数，四个车轮的胎面数值均按 CSP 的 `tyreInsideTemperature`、`tyreMiddleTemperature`、`tyreOutsideTemperature` 顺序从屏幕左向右显示，左右轮上方的内外侧标签相互镜像。
 
 ## 操作与脚本
 
@@ -178,5 +188,5 @@ nix-shell --run '"$DRIVING_LAB_PYTHON" -m unittest discover -s test'
 用 Nix 构建 Windows x64 安装包：
 
 ```sh
-nix-shell packaging/windows/shell.nix --run 'python3 packaging/windows/build.py --output DrivingLab-0.3.0-windows-x64-setup.exe'
+nix-shell packaging/windows/shell.nix --run 'python3 packaging/windows/build.py --output DrivingLab-0.3.1-windows-x64-setup.exe'
 ```

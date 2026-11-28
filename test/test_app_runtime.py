@@ -82,6 +82,22 @@ class AppRuntimeTests(unittest.TestCase):
         self.assertEqual(app.window("windowMain")[0]["label"], "Ready")
         self.assertEqual(neighbor.read_text(), "test sentinel")
 
+    def test_app_observes_live_per_wheel_tread_and_wear(self):
+        app = self.start("""
+            local wheel=ac.getCar(0).wheels[1]
+            function script.windowMain()
+              ui.text(string.format('%.1f %.1f %.1f %.1f %.3f %.2f',
+                wheel.tyreInsideTemperature, wheel.tyreMiddleTemperature, wheel.tyreOutsideTemperature,
+                wheel.tyreCoreTemperature, wheel.tyreWear, wheel.tyreVirtualKM))
+            end
+        """)
+        for field, value in (("wheel_inside_temperature_c", 45.), ("wheel_middle_temperature_c", 43.),
+                             ("wheel_outside_temperature_c", 42.), ("wheel_temperature_c", 40.),
+                             ("wheel_wear_fraction", .125), ("wheel_virtual_km", .76)):
+            setattr(self.state, field, (0., value, 0., 0.))
+        app.update(self.state, .01, {})
+        self.assertEqual(app.window("windowMain")[0]["label"], "45.0 43.0 42.0 40.0 0.125 0.76")
+
     def test_window_tabs_and_input(self):
         app = self.start("""
             local value='initial'

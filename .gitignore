@@ -48,6 +48,7 @@
 !/src/driving_lab/physics/driveline.py
 !/src/driving_lab/physics/ground_contact.py
 !/src/driving_lab/physics/suspension.py
+!/src/driving_lab/physics/tyre_condition.py
 !/src/driving_lab/physics/tyre_model.py
 !/src/driving_lab/physics/vehicle.py
 !/src/driving_lab/physics/vehicle_collision.py
@@ -77,6 +78,7 @@
 !/src/driving_lab/ui/launcher_preview.py
 !/src/driving_lab/ui/native_ui.py
 !/src/driving_lab/ui/session_pages.py
+!/src/driving_lab/ui/tyres_overlay.py
 
 !/test/
 !/test/__init__.py
@@ -108,6 +110,7 @@
 !/test/test_track_starts.py
 !/test/test_suspension.py
 !/test/test_tyre_model.py
+!/test/test_tyres_overlay.py
 !/test/test_vehicle.py
 !/test/test_vehicle_collision.py
 !/test/test_view_orientation.py

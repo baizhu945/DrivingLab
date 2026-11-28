@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from driving_lab.physics.suspension import AxleSuspension, SuspensionDynamics
+from driving_lab.physics.tyre_condition import TreadRing, TyreCondition
 from driving_lab.physics.tyre_model import AxleTyre, sample, wheel_angles
 
 GRAVITY = 9.80665
@@ -224,6 +225,19 @@ class Parameters:
     rear_tyre_curve_y: tuple = ()
     front_tyre_camber_curve: tuple = ()
     rear_tyre_camber_curve: tuple = ()
+    tyre_compound_short_name: str = ""
+    tyre_wear_use_load: float = 0.
+    tyre_camber_temperature_spread: float = 1.
+    front_tyre_wear_curve: tuple = ()
+    rear_tyre_wear_curve: tuple = ()
+    front_tyre_surface_transfer: float = -1.
+    rear_tyre_surface_transfer: float = -1.
+    front_tyre_core_transfer: float = 0.
+    rear_tyre_core_transfer: float = 0.
+    front_tyre_internal_core_transfer: float = 0.
+    rear_tyre_internal_core_transfer: float = 0.
+    front_tyre_patch_transfer: float = 0.
+    rear_tyre_patch_transfer: float = 0.
     front_tyre_temp_curve: tuple = ()
     rear_tyre_temp_curve: tuple = ()
 
@@ -257,7 +271,11 @@ class Parameters:
                 raise ValueError("Unknown generic parameter(s): " + ", ".join(sorted(unknown)))
             values = {}
             for key, value in config.items():
-                if key in ("front_suspension","rear_suspension"):
+                if key == "tyre_compound_short_name":
+                    if not isinstance(value, str):
+                        raise ValueError("Expected a compound name")
+                    values[key] = value
+                elif key in ("front_suspension","rear_suspension"):
                     values[key] = None if value is None else AxleSuspension.from_config(value)
                 elif key == "aero_yaw_maps":
                     if not isinstance(value, (list, tuple)):
@@ -280,7 +298,7 @@ class Parameters:
 
     def validate(self) -> None:
         for key, value in asdict(self).items():
-            if key in ("aero_fins", "aero_yaw_maps", "front_suspension", "rear_suspension"):
+            if key in ("aero_fins", "aero_yaw_maps", "front_suspension", "rear_suspension", "tyre_compound_short_name"):
                 continue  # Nested aerodynamic configurations were checked on input.
             if isinstance(value, tuple):
                 columns = {"steering_curve": 3, "steering_camber_curve": 3, "aero_speed_curve": 4}.get(key, 2)
@@ -315,9 +333,15 @@ class Parameters:
                 raise ValueError(f"{key} must be non-negative")
         if self.front_roll_fraction != -1 and not 0 <= self.front_roll_fraction <= 1:
             raise ValueError("Expected front roll fraction in [0, 1], or -1 for static distribution")
+        if self.tyre_wear_use_load not in (0., 1.) or self.tyre_camber_temperature_spread < 0:
+            raise ValueError("Invalid load-dependent wear or camber temperature spread")
         if not 0 <= self.tyre_surface_grip_temperature_fraction <= 1:
             raise ValueError("Expected surface temperature fraction in [0, 1]")
         for axle in ("front", "rear"):
+            transfer = getattr(self, f"{axle}_tyre_surface_transfer")
+            curve = getattr(self, f"{axle}_tyre_wear_curve")
+            if transfer != -1 and transfer < 0 or curve and (curve[0][0] < 0 or curve[-1][0] <= 0):
+                raise ValueError("Invalid tread exchange rate or virtual distance range")
             falloff = getattr(self, f"{axle}_tyre_falloff_speed")
             if falloff < 0 and falloff != -1:
                 raise ValueError("Tyre falloff speed must be nonnegative or unset")
@@ -329,7 +353,7 @@ class Parameters:
             for key in ("tyre_cx_mult", "track_m", "wheel_radius_m", "tyre_load_exp_x", "tyre_load_exp_y"):
                 if getattr(self, f"{axle}_{key}") <= 0:
                     raise ValueError(f"{axle}_{key} must be positive")
-            for key in ("tyre_dropoff_gain", "tyre_flex_gain", "tyre_pressure_flex_gain", "tyre_dropoff_exponent",
+            for key in ("tyre_core_transfer", "tyre_internal_core_transfer", "tyre_patch_transfer", "tyre_dropoff_gain", "tyre_flex_gain", "tyre_pressure_flex_gain", "tyre_dropoff_exponent",
                         "tyre_aligning_scale", "tyre_tread_area_m2", "tyre_friction_heat", "tyre_core_rolling_heat",
                         "pressure_rolling_coefficient_per_psi", "tyre_surface_rolling_heat", "tyre_cool_factor", "rolling_speed_factor", "wheel_inertia_kgm2", "tyre_reference_load_n", "tyre_mu_x", "tyre_mu_y",
                         "tyre_rate_n_per_m", "tyre_pressure_spring_gain", "tyre_radius_growth_m_per_rad_s",
@@ -369,6 +393,9 @@ class Vehicle:
         self.tyres = tuple(AxleTyre.from_parameters(p, axle, .5*p.mass_kg*GRAVITY*share)
                            for axle, share in (("front", p.front_weight_fraction),
                                                ("rear", 1-p.front_weight_fraction)))
+        self.tyre_conditions = tuple(TyreCondition(p, axle, tyre) for axle, tyre in
+                                     zip(("front", "rear"), self.tyres))
+        self.tyre_wear_rate = 1.
         self.air_density = AIR_DENSITY
         self.wind_world_mps = (0., 0.)
         self.suspension = None
@@ -388,7 +415,7 @@ class Vehicle:
             "limitations": [
                 "Vertical dynamics require wheel/tyre spring data; unsupported cars use quasi-static wheel loads.",
                 "Contact-patch forces use an approximate combined-slip law. Unspecified wheel inertia uses ideal rolling.",
-                "Effective tread and carcass temperatures approximate heating. Lateral temperature bands and wear are not modeled.",
+                "Tread heating, local hot spots and load-sensitive abrasion approximate compound behaviour. Graining, blistering and punctures are not modeled.",
             ],
         }
         self.reset(0.0, 0.0, 0.0)
@@ -396,11 +423,13 @@ class Vehicle:
     def reset(self, x: float = 0.0, z: float = 0.0,
               heading: float = 0.0) -> dict[str, Any]:
         values = (x, z, heading, self.track_grip, self.ambient_temperature_c,
-                  self.road_temperature_c, self.blankets_temperature_c, self.air_density, *self.wind_world_mps)
+                  self.road_temperature_c, self.blankets_temperature_c, self.air_density, self.tyre_wear_rate, *self.wind_world_mps)
         if not all(math.isfinite(float(v)) for v in values):
             raise ValueError("Pose, grip and environment must be finite")
         if self.air_density <= 0 or len(self.wind_world_mps) != 2:
             raise ValueError("Expected positive air density and a horizontal world wind vector")
+        if self.tyre_wear_rate < 0:
+            raise ValueError("Tyre wear rate must be nonnegative")
         if self.track_grip < 0:
             raise ValueError("track_grip must be non-negative")
         if min(self.ambient_temperature_c, self.road_temperature_c,
@@ -417,7 +446,11 @@ class Vehicle:
         self.temperature_c = float(self.blankets_temperature_c)
         self.tyre_temperatures_c = [self.temperature_c] * 4
         self.tyre_surface_temperatures_c = [self.temperature_c] * 4
-        self.wheel_pressure_psi = [tyre.pressure(self.temperature_c,self.ambient_temperature_c)
+        self.tyre_virtual_km = [0.] * 4
+        self.tyre_shoulder_split_c = [0.] * 4
+        self.tyre_shoulder_crown_c = [0.] * 4
+        self.tyre_rings = [TreadRing() for _ in range(4)]
+        self.wheel_pressure_psi = [tyre.pressure(self.temperature_c,self.ambient_temperature_c,self.air_density)
                                    for tyre in self.tyres for _ in range(2)]
         self.wheel_camber_rad = self.camber_angles(0.)
         self.wheel_aligning_torque_nm = [0.] * 4
@@ -514,21 +547,23 @@ class Vehicle:
         for i, ((sa, ca), radius, drive, load) in enumerate(zip(steer_basis, radii, drive_forces, self.wheel_load_n)):
             axle = i//2
             tyre = self.tyres[axle]
+            condition = self.tyre_conditions[axle]
             x = p.wheelbase_m * ((1-axle) - p.front_weight_fraction)
             y = (.5 if i%2 == 0 else -.5) * tracks[axle] - p.cg_offset_left_m
             longitudinal, lateral = self.u - y*self.yaw_rate, self.v + x*self.yaw_rate
             roll = ca*longitudinal + sa*lateral
             side = -sa*longitudinal + ca*lateral
             temperature = self.tyre_temperatures_c[i]
-            pressure = tyre.pressure(temperature, self.ambient_temperature_c)
+            pressure = tyre.pressure(temperature, self.ambient_temperature_c, self.air_density)
             self.wheel_pressure_psi[i] = pressure
             old_spin = self.wheel_angular_speed_rad_s[i]
             growth = tyre.radius_growth * abs(old_spin)
             free_radius = radius + growth
             slip_speed = math.hypot(old_spin*free_radius - roll, side)
-            grip_temp = temperature + p.tyre_surface_grip_temperature_fraction * (
-                self.tyre_surface_temperatures_c[i] - temperature)
-            cap_x, cap_y = tyre.capacities(load, grip_temp, self.track_grip*self.surface_grip[i],
+            rotation = self.wheel_rotation_rad[i]
+            grip_temp = self.practical_temperature(i)
+            wear_grip = condition.wear_grip(self.tyre_virtual_km[i])
+            cap_x, cap_y = tyre.capacities(load, grip_temp, self.track_grip*self.surface_grip[i]*wear_grip,
                                            speed=slip_speed, pressure=pressure)
             peak_tangent = tyre.peak_tangent(load, pressure)
             # Regularize slip at walking speed. The transient compliance includes
@@ -567,8 +602,14 @@ class Vehicle:
             self.wheel_angular_speed_rad_s[i] = spin
             self.wheel_rotation_rad[i] += .5 * (old_spin + spin) * h
             self.wheel_slip_ratio[i] = (spin*radius-roll)/max(abs(roll), 1.)
-            self.wheel_normalized_slip[i] = (math.hypot(self.wheel_slip_ratio[i]*tyre.cx_mult,
-                                                        tangent)/peak_tangent if peak_tangent else 0.)
+            if peak_tangent:
+                self.wheel_normalized_slip[i] = math.hypot(self.wheel_slip_ratio[i]*tyre.cx_mult,
+                                                          tangent) / peak_tangent
+            else:
+                # The untabulated contact law reaches its longitudinal capacity
+                # at 10% slip; report lateral demand against its own stiffness.
+                lateral_demand = tyre.stiffness * slip / cap_y if cap_y > 0 else 0.
+                self.wheel_normalized_slip[i] = math.hypot(self.wheel_slip_ratio[i]/.10, lateral_demand)
             aligning = tyre.aligning_torque(fy, roll, self.radii[i], self.wheel_loaded_radius_m[i],
                                              self.wheel_normalized_slip[i])
             self.wheel_aligning_torque_nm[i] = aligning
@@ -581,7 +622,18 @@ class Vehicle:
             moment_z += x*body_y - y*body_x
             temp = self.tyre_temperatures_c[i]
             heat = abs(fx * (spin*radius-roll)) + abs(fy*side)
-            if tyre.area:
+            slip_speed = math.hypot(spin*radius-roll, side)
+            self.tyre_virtual_km[i] += condition.wear_increment(slip_speed, load, h, self.tyre_wear_rate)
+            if condition.thermal_table:
+                surface, core, heat_gain, cooling = condition.temperatures(
+                    self.tyre_surface_temperatures_c[i], temp, self.ambient_temperature_c,
+                    self.road_temperature_c, speed, heat, abs(spin*radius)*rolling_loss, load > 0, h)
+                self.tyre_surface_temperatures_c[i], self.tyre_temperatures_c[i] = surface, core
+                self.tyre_shoulder_split_c[i], self.tyre_shoulder_crown_c[i] = condition.bands(
+                    self.tyre_shoulder_split_c[i], self.tyre_shoulder_crown_c[i],
+                    heat_gain, cooling, pressure, camber, h)
+                self.tyre_rings[i].advance(rotation, self.wheel_rotation_rad[i]-rotation, heat_gain, cooling, h)
+            elif tyre.area:
                 surface = self.tyre_surface_temperatures_c[i]
                 surface, core = tyre.temperatures(surface, temp, self.ambient_temperature_c,
                                                   self.road_temperature_c, speed, heat,
@@ -664,10 +716,20 @@ class Vehicle:
         self.time_s += self.dt
         return self.snapshot()
 
+    def practical_temperature(self, i):
+        core = self.tyre_temperatures_c[i]
+        patch = self.tyre_surface_temperatures_c[i] + self.tyre_rings[i].at(self.wheel_rotation_rad[i])
+        return core + self.parameters.tyre_surface_grip_temperature_fraction*(patch-core)
+
     def snapshot(self) -> dict[str, Any]:
         c = self._controls
         p = self.parameters
         dx, dz = p.cg_plan_offset(self.heading)
+        corners = (self.tyre_conditions[0],)*2 + (self.tyre_conditions[1],)*2
+        practical = tuple(self.practical_temperature(i) for i in range(4))
+        middle = tuple(mean - 2./3.*crown for mean, crown in
+                       zip(self.tyre_surface_temperatures_c, self.tyre_shoulder_crown_c))
+        shoulders = tuple(mid+crown for mid, crown in zip(middle, self.tyre_shoulder_crown_c))
         return {
             "time_s": self.time_s, "Time": self.time_s,
             "x": self.x, "z": self.z, "heading": self.heading,
@@ -701,6 +763,21 @@ class Vehicle:
             "wheel_rotation_rad": tuple(self.wheel_rotation_rad),
             "wheel_temperature_c": tuple(self.tyre_temperatures_c),
             "wheel_surface_temperature_c": tuple(self.tyre_surface_temperatures_c),
+            "wheel_inside_temperature_c": tuple(t+d for t,d in zip(shoulders, self.tyre_shoulder_split_c)),
+            "wheel_middle_temperature_c": middle,
+            "wheel_outside_temperature_c": tuple(t-d for t,d in zip(shoulders, self.tyre_shoulder_split_c)),
+            "wheel_practical_temperature_c": practical,
+            "wheel_temperature_grip": tuple(sample(c.tyre.temp_curve, t)[0] if c.tyre.temp_curve else 1.
+                                            for c,t in zip(corners, practical)),
+            "wheel_optimal_temperature_c": tuple(c.optimum for c in corners),
+            "wheel_temperature_window_c": tuple(c.window for c in corners),
+            "wheel_optimal_pressure_psi": tuple(c.tyre.ideal_pressure for c in corners),
+            "wheel_virtual_km": tuple(self.tyre_virtual_km),
+            "wheel_wear_available": tuple(bool(c.wear_limit) for c in corners),
+            "wheel_wear_fraction": tuple(min(1., km/c.wear_limit) if c.wear_limit else 0.
+                                         for c, km in zip(corners, self.tyre_virtual_km)),
+            "wheel_wear_grip": tuple(c.wear_grip(km) for c, km in zip(corners, self.tyre_virtual_km)),
+            "tyre_compound_short_name": p.tyre_compound_short_name,
             "wheel_pressure_psi": tuple(self.wheel_pressure_psi),
             "tyre_temperature_c": self.temperature_c,
             "ambient_temperature_c": self.ambient_temperature_c,

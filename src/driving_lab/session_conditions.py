@@ -77,6 +77,7 @@ class Conditions:
     road_c: float = 25.
     initial_tyre_c: float = 20.
     grip: float = 1.
+    tyre_wear_rate: float = 1.
     wind_x_kmh: float = 0.
     wind_z_kmh: float = 0.
     air_density_kg_m3: float = 1.225
@@ -88,6 +89,7 @@ class Conditions:
         car.road_temperature_c = self.road_c
         car.blankets_temperature_c = self.initial_tyre_c
         car.track_grip = self.grip
+        car.tyre_wear_rate = self.tyre_wear_rate
         car.wind_world_mps = self.wind_x_kmh / 3.6, self.wind_z_kmh / 3.6
         car.air_density = self.air_density_kg_m3
 
@@ -96,7 +98,7 @@ class Conditions:
             raise ValueError("Expected a JSON object containing known session conditions")
         data = dict(data)
         ranges = {"ambient_c": (-100, 100), "road_c": (-100, 200), "initial_tyre_c": (-100, 300),
-                  "grip": (0, 2), "wind_x_kmh": (-400, 400), "wind_z_kmh": (-400, 400),
+                  "grip": (0, 2), "tyre_wear_rate": (0, math.inf), "wind_x_kmh": (-400, 400), "wind_z_kmh": (-400, 400),
                   "air_density_kg_m3": (.1, 2), "sun_angle_deg": (-180, 180)}
         for key in data.keys() & ranges.keys():
             value = number(data, key, *ranges[key])
@@ -134,6 +136,7 @@ class Conditions:
         road = number(temp, "ROAD", -100, 200)
         initial = ambient
         assists = dict(sections(ac_config_file(library, "assists.ini"))).get("ASSISTS", {})
+        wear_rate = number(assists, "TYRE_WEAR", 0, math.inf)
         if assists.get("TYRE_BLANKETS") == "1":
             tyre = dict(sections(car_dir / "data/tyres.ini"))
             blanket = number(tyre.get("ADDITIONAL1", {}), "BLANKETS_TEMP", -100, 300)
@@ -152,7 +155,8 @@ class Conditions:
         # Standard dry air at sea level; a measured density can include local weather and altitude.
         density = 101325. / (287.05 * (273.15 + ambient))
         result = replace(defaults, ambient_c=ambient, road_c=defaults.road_c if road is None else road,
-                       initial_tyre_c=initial, wind_x_kmh=wx, wind_z_kmh=wz, air_density_kg_m3=density,
+                       initial_tyre_c=initial, tyre_wear_rate=1. if wear_rate is None else wear_rate,
+                       wind_x_kmh=wx, wind_z_kmh=wz, air_density_kg_m3=density,
                        grip=defaults.grip if grip is None else grip / 100,
                        sun_angle_deg=number(race.get("LIGHTING", {}), "SUN_ANGLE", -180, 180))
         local = Path(library) / "reference-conditions.json"

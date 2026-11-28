@@ -23,12 +23,14 @@ class ConditionsTest(unittest.TestCase):
             (cfg/'race.ini').write_text('[RACE]\nMODEL=car\nTRACK=track\n[TEMPERATURE]\nAMBIENT=0\nROAD=4\n'
                                         '[WIND]\nSPEED_KMH_MIN=6\nSPEED_KMH_MAX=14\nDIRECTION_DEG=0\n'
                                         '[DYNAMIC_TRACK]\nSESSION_START=94\n[LIGHTING]\nSUN_ANGLE=-20')
-            (cfg/'assists.ini').write_text('[ASSISTS]\nTYRE_BLANKETS=1')
+            (cfg/'assists.ini').write_text('[ASSISTS]\nTYRE_BLANKETS=1\nTYRE_WEAR=2.5')
             cond = Conditions.for_session(library, car, track)
             self.assertEqual((cond.ambient_c, cond.road_c, cond.initial_tyre_c, cond.grip), (0, 4, 63, .94))
+            self.assertEqual(cond.tyre_wear_rate, 2.5)
             self.assertEqual((cond.wind_x_kmh, cond.wind_z_kmh, cond.sun_angle_deg), (0, -10, -20))
             self.assertEqual(Conditions.for_session(library, car, root/'Other'), Conditions())
-            (library/'assists.ini').write_text('[ASSISTS]\nTYRE_BLANKETS=0')
+            (library/'assists.ini').write_text('[ASSISTS]\nTYRE_BLANKETS=0\nTYRE_WEAR=0')
+            self.assertEqual(Conditions.for_session(library, car, track).tyre_wear_rate, 0)
             self.assertEqual(ac_config_file(library, 'assists.ini'), library/'assists.ini')
             self.assertEqual(Conditions.for_session(library, car, track).initial_tyre_c, 0)
             (library/'race.ini').write_text('[RACE]\nMODEL=car\nTRACK=track\nCONFIG_TRACK=short')
@@ -80,7 +82,7 @@ class ConditionsTest(unittest.TestCase):
                 self.assertEqual(state['wind_world_mps'], (0, 10))
                 self.assertEqual(state['wheel_temperature_c'], (6,)*4)
                 self.assertEqual(state['air_density_kg_m3'], 1.06)
-            for data in ({'grip': -1}, {'air_density_kg_m3': 'nan'}, {'sun_direction': [0,0,0]},
+            for data in ({'tyre_wear_rate': -1}, {'grip': -1}, {'air_density_kg_m3': 'nan'}, {'sun_direction': [0,0,0]},
                          {'sun_direction': [1,2]}, {'wind': 0}):
                 path.write_text(json.dumps(data))
                 with self.assertRaises(ValueError):
