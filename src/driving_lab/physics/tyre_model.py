@@ -147,7 +147,7 @@ class AxleTyre:
         y = sample(self.curve_y, load)[0] if self.curve_y else self.mu_y * ratio**(self.exp_y-1)
         scale = load * track_grip
         if pressure is not None and self.ideal_pressure > 0 and self.cold_pressure > 0:
-            scale *= max(0., 1 - self.pressure_sensitivity*abs(pressure-self.ideal_pressure))
+            scale /= 1. + self.pressure_sensitivity*abs(pressure-self.ideal_pressure)
         scale /= 1 + self.speed_sensitivity*abs(speed)
         if self.temp_curve:
             scale *= sample(self.temp_curve, temperature)[0]
@@ -228,7 +228,7 @@ class AxleTyre:
         order = max(1., exponent + shape*(.5-a*b))
         return 1. / (b * (1.+(a/b)**order)**(1./order))
 
-    def contact(self, omega, roll, radius, drive, resistance, cap_x, cap_y, side_tangent, dt, *, arm=None, peak_tangent=None, load=None):
+    def contact(self, omega, roll, radius, drive, resistance, cap_x, cap_y, side_tangent, dt, *, arm=None, peak_tangent=None, load=None, slip_gain=1., previous_slip=0.):
         """Implicit wheel, brake and combined tyre forces in the contact frame."""
         arm = radius if arm is None else arm
         if not (self.peak_angle and self.inertia and cap_x and cap_y):
@@ -268,14 +268,18 @@ class AxleTyre:
             return (capacity*scale*magnitude*tx, cap_y*scale*magnitude*ty,
                     capacity*scale*(slope*tx*tx + (magnitude/norm)*ty*ty))
 
-        locked = -roll*normalizer
+        # Retain longitudinal carcass strain while solving the wheel momentum balance
+        # at the end of the same step. Relaxation applies to the braking-to-lock branch too.
+        memory = (1. - slip_gain) * previous_slip * self.cx_mult / peak
+        normalizer *= slip_gain
+        locked = memory - roll*normalizer
         # Static brake friction may balance exactly at zero angular velocity.
         locked_fx, locked_fy, _ = contact_at(locked)
         imbalance = omega/mobility + drive_torque - locked_fx*arm
         if abs(imbalance) <= resist_torque:
             return locked_fx, locked_fy, 0.
         free_spin = omega + mobility * (drive_torque - math.copysign(resist_torque, imbalance))
-        free = (radius*free_spin - roll)*normalizer
+        free = memory + (radius*free_spin - roll)*normalizer
         factor = mobility*arm*radius*normalizer
         lo, hi = sorted((0., free))
         # Safeguarded Newton for backward Euler at the end-of-step slip.

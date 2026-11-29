@@ -154,7 +154,7 @@ def _corner_leverage(section, elements, side):
     bodies = ["HUB_L"] + [v for k,v in section.items() if k.endswith("_NAME")
                           and section.get(k[:-5]+"_MIRROR") == "1"]
     if len(set(bodies)) != len(bodies) or len(bodies) > 32:
-        return {}, {}
+        return {}, {}, None
     def jac(name, point):
         matrix = np.zeros((3,6*len(bodies)))
         if name in bodies:
@@ -200,7 +200,7 @@ def _corner_leverage(section, elements, side):
     rhs[-1] = 1.
     velocity = np.linalg.lstsq(matrix,rhs,rcond=None)[0]
     if np.max(abs(matrix @ velocity-rhs)) > 1e-5:
-        return {}, {}
+        return {}, {}, None
     def determined(row):
         # Discard unsupported or disconnected mechanisms whose force point is free.
         multipliers = np.linalg.lstsq(matrix.T,row,rcond=None)[0]
@@ -227,12 +227,17 @@ def _corner_leverage(section, elements, side):
                     angular_rate = float(row @ velocity)
                     reflection = 1. if side == "0" or abs(axis[0]) > .999 else -1.
                     bars[key] = reflection*angular_rate
-    return coils,bars
+    # Translation and rotation of the constrained upright for one metre of
+    # wheel jounce. A free linkage component cannot define an anti-dive geometry.
+    axes = (0, 2, 3, 5)
+    basis = np.eye(len(velocity))
+    upright = velocity[list(axes)] if all(determined(basis[i]) for i in axes) else None
+    return coils, bars, upright
 
 
 def cosmic_leverage(section, elements):
-    left, left_bars = _corner_leverage(section,elements,"0")
-    right, right_bars = _corner_leverage(section,elements,"1")
+    left, left_bars, left_upright = _corner_leverage(section,elements,"0")
+    right, right_bars, right_upright = _corner_leverage(section,elements,"1")
     coils = {k: math.sqrt(.5*(v*v+right[k]**2)) for k,v in left.items() if k in right}
     links = {}
     for k, a in left_bars.items():
@@ -241,11 +246,12 @@ def cosmic_leverage(section, elements):
             # Energy = 1/2 k(theta_L-theta_R)^2. Project onto heave and
             # roll of the symmetric axle, retaining crossed droplink signs.
             links[k] = (((a+b)*.5)**2, ((a-b)*.5)**2)
-    return coils,links
+    rates = .5*(left_upright + right_upright) if left_upright is not None and right_upright is not None else None
+    return coils, links, rates
 
 
-def longitudinal_flex_rate(section,elements,coil):
-    """Wheel-difference stiffness of a sprung subframe's chassis-flex hinge."""
+def longitudinal_flex_hinge(section,elements,coil):
+    """Wheel-difference stiffness, location and axis of a sprung subframe hinge."""
     supported = {coil.get("BODY_A"),coil.get("BODY_B")}
     for name, torsion in elements.items():
         if "_TORSION_" not in name:
@@ -264,7 +270,7 @@ def longitudinal_flex_rate(section,elements,coil):
         track = scalar(section,"TRACK",0.)
         rate = scalar(torsion,"RATE",0.)
         if abs(axis[2])>.9 and track>0 and rate>0:
-            return math.degrees(rate)/(track*axis[2])**2
+            return math.degrees(rate)/(track*axis[2])**2, pa, axis
     return None
 
 
@@ -309,7 +315,12 @@ def suspension_data(model, data, suspension, tyres, dampers, setup, car):
         stop = scalar(wheel,"BUMP_STOP_RATE",0.)
         if wheel.get("TYPE","").upper()=="COSMIC":
             elements = {k:v for k,v in suspension.items() if k.startswith(axle+"_")}
-            coils,bars = cosmic_leverage(wheel,elements)
+            coils, bars, upright = cosmic_leverage(wheel, elements)
+            radius = model.get(axle.lower() + "_wheel_radius_m", 0.)
+            if upright is not None and radius > 0.:
+                inward, forward, pitch, camber = map(float, upright)
+                extra.update(camber_per_m=camber, contact_inboard_per_m=inward + radius*camber,
+                             hub_forward_per_m=forward, upright_pitch_per_m=pitch)
             # A single symmetric corner coilover is supported. Do not sum unrelated
             # heave actuators or apply a piston rate as a wheel rate without geometry.
             key = axle+"_COILOVER_0"
@@ -341,10 +352,19 @@ def suspension_data(model, data, suspension, tyres, dampers, setup, car):
                 torsion = math.degrees(scalar(elements[name],"RATE",0.))
                 roll += torsion*anti
                 heave += torsion*common
-            flex = longitudinal_flex_rate(wheel,elements,coil)
-            if flex and rate > 0:
-                pair = .5*rate+roll
-                roll = max(0., 1/(1/pair+1/flex)-.5*rate)
+            hinge = longitudinal_flex_hinge(wheel, elements, coil)
+            if hinge and rate > 0:
+                flex, origin, axis = hinge
+                pair = .5*rate + roll
+                roll = max(0., 1/(1/pair+1/flex) - .5*rate)
+                # The two roll compliances act in series. The portion of axle
+                # articulation carried by the hinge also carries its contact-force moment.
+                fraction = scalar(suspension.get("BASIC", {}), "CG_LOCATION", .5)
+                axle_z = model.get("wheelbase_m", 0.)*(int(axle == "FRONT")-fraction)
+                rake = float(axis[1]/axis[2])
+                height = origin[1] + rake*(axle_z-origin[2]) + radius - scalar(wheel, "BASEY", 0.)
+                extra.update(flex_share=pair/(flex+pair), flex_axis_rake=rake,
+                             flex_height_over_track=float(height/scalar(wheel, "TRACK")))
         if rate <= 0:
             continue
         table = dampers.get(axle+"_C0",{}) if dampers.get("HEADER",{}).get("ENABLE")=="1" else {}
@@ -643,6 +663,24 @@ def mapped_wing_areas(spec, speed):
     return cd * sample(drag_curve, speed, 1.), lift * share, lift * (1-share)
 
 
+def mapped_drag_point(model, data, mapping):
+    """Read the map's fixed drag point in chassis coordinates and move it to the combined CG."""
+    raw = mapping.get("DRAG_OFFSET", "")
+    z_table = lut(data, mapping.get("DRAG_OFFSET_Z"))
+    if not raw and not z_table:
+        return (0., 0., 0.)
+    try:
+        left, up = map(float, (raw or "0,0").split(","))
+    except ValueError:
+        return (0., 0., 0.)
+    if not math.isfinite(left) or not math.isfinite(up):
+        return (0., 0., 0.)
+    # A constant Z table declares one location for the entire operating range.
+    forward = z_table[0][1] if z_table and all(y == z_table[0][1] for _, y in z_table) else 0.
+    return (left - model.get("cg_offset_left_m", 0.), up - model.get("cg_offset_up_m", 0.),
+            forward - model.get("cg_offset_forward_m", 0.))
+
+
 def aero_data(model, data, aero, car, suspension):
     """Evaluate horizontal aero at static ride height and retain vertical-fin yaw curves."""
     length = model.get("wheelbase_m")
@@ -710,13 +748,12 @@ def aero_data(model, data, aero, car, suspension):
                 ]
                 maps.append((base_cl, base_cd, front, *speed_curves))
                 yaw_curves = [lut(data, mapping.get("MAP_YAW_" + name)) for name in ("CL", "CD", "BALANCE")]
-                angles = sorted({x for curve in yaw_curves for x, _ in curve})
-                if angles:
-                    speeds = sorted({0.} | {x for curve in speed_curves for x, _ in curve if x >= 0})
-                    speed_table = [(speed, *mapped_wing_areas(maps[-1], speed)) for speed in speeds]
-                    yaw_maps.append(dict(speed=speed_table, yaw=[
-                        (x, sample(yaw_curves[0], x, 1.), sample(yaw_curves[1], x, 1.), sample(yaw_curves[2], x))
-                        for x in angles]))
+                angles = sorted({x for curve in yaw_curves for x, _ in curve}) or [0.]
+                speeds = sorted({0.} | {x for curve in speed_curves for x, _ in curve if x >= 0})
+                speed_table = [(speed, *mapped_wing_areas(maps[-1], speed)) for speed in speeds]
+                yaw_maps.append(dict(speed=speed_table, drag_point_m=mapped_drag_point(model, data, mapping), yaw=[
+                    (x, sample(yaw_curves[0], x, 1.), sample(yaw_curves[1], x, 1.), sample(yaw_curves[2], x))
+                    for x in angles]))
                 found = True
                 continue
         area = scalar(wing, "CHORD", 0.0) * scalar(wing, "SPAN", 0.0)

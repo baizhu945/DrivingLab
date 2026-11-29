@@ -180,6 +180,7 @@ class Simulation:
                                                              with_materials=True)
         self.vehicle.surface_grip = s.surface_grip = grip
         self.vehicle.road_gradient = s.road_gradient = gradient
+        self.vehicle.surface_normals = normals
         s.wheel_contact_height_m, s.wheel_contact_normal = heights, normals
         p = self.vehicle.parameters
         if self.vehicle.suspension is not None and not self.vehicle.suspension.ready:

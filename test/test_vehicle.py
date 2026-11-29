@@ -12,6 +12,30 @@ class GenericVehicleTest(unittest.TestCase):
         self.assertEqual(vehicle.state["speed_kmh"], 0.0)
         self.assertEqual(vehicle.state["telemetry"], {})
 
+    def test_broadside_mapped_wing_load_reaches_the_wheels(self):
+        car = Vehicle({"drag_area_m2": 0., "front_lift_area_m2": 3., "rear_lift_area_m2": 4.,
+                       "aero_yaw_maps": [dict(speed=[(0., 0., 2., 4.)],
+                                              yaw=[(0., 1., 1., 0.), (90., .5, 1., 0.)])]}, dt=.001)
+        car.wind_world_mps = (-20., 0.)
+        state = car.step(0., 0., 0.)
+        # The additional conventional front area receives no longitudinal flow.
+        q = .5 * car.air_density * 20.**2
+        static_axle_load = .5 * car.parameters.mass_kg * 9.80665
+        self.assertAlmostEqual(sum(state["wheel_load_n"][:2]), static_axle_load + q)
+        self.assertAlmostEqual(sum(state["wheel_load_n"][2:]), static_axle_load + 2*q)
+
+    def test_mapped_drag_above_cg_transfers_load_to_rear_axle(self):
+        cfg = {"wheelbase_m": 2., "drag_area_m2": 2., "aero_yaw_maps": [
+            dict(speed=[(0., 1.2, 0., 0.)], yaw=[(0., 1., 1., 0.)], drag_point_m=(.1, .25, 0.))]}
+        car = Vehicle(cfg, dt=.001)
+        car.wind_world_mps = (0., -20.)
+        state = car.step(0., 0., 0.)
+        drag = .5 * car.air_density * 20.**2 * 1.2
+        static = .5 * car.parameters.mass_kg * 9.80665
+        self.assertAlmostEqual(sum(state["wheel_load_n"][:2]), static - drag*.25/2.)
+        self.assertAlmostEqual(sum(state["wheel_load_n"][2:]), static + drag*.25/2.)
+        self.assertAlmostEqual(state["yaw_rate"], .001 * drag*.1/car.parameters.yaw_inertia_kgm2)
+
     def test_fixed_input_is_exactly_repeatable(self):
         vehicle = Vehicle(dt=0.005)
 

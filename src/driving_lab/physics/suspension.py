@@ -24,6 +24,14 @@ class AxleSuspension:
     rubber_gap_m: float = 0.
     rubber_curve: tuple = ()
     design_preload_n: float | None = None
+    camber_per_m: float = 0.
+    contact_inboard_per_m: float = 0.
+    hub_forward_per_m: float = 0.
+    upright_pitch_per_m: float = 0.
+    flex_share: float = 0.
+    flex_height_over_track: float = 0.
+    flex_axis_rake: float = 0.
+
 
     @classmethod
     def from_config(cls, spec):
@@ -47,11 +55,15 @@ class AxleSuspension:
                          for k,v in values.items()})
         except (ValueError, TypeError) as exc:
             raise ValueError("Invalid suspension parameters") from exc
+        signed = ("camber_per_m", "contact_inboard_per_m", "hub_forward_per_m",
+                  "upright_pitch_per_m", "flex_height_over_track", "flex_axis_rake")
         optional = ("bump_gap_m", "droop_gap_m", "design_preload_n")
         if (not all(math.isfinite(v) for k,v in vars(obj).items()
                     if k in optional and v is not None)
                 or not all(v is not None and math.isfinite(v) and v >= 0 for k,v in vars(obj).items()
-                    if k not in (*optional, "bump", "rebound", "rubber_curve"))
+                    if k not in (*optional, *signed, "bump", "rebound", "rubber_curve"))
+                or not all(math.isfinite(getattr(obj, k)) for k in signed)
+                or obj.flex_share > 1.
                 or min(obj.hub_mass_kg,obj.wheel_rate_n_m) <= 0):
             raise ValueError("Expected positive hub mass and wheel rate, and nonnegative suspension parameters")
         return obj
@@ -181,7 +193,27 @@ class SuspensionDynamics:
         self.kt = np.maximum(.01*self.reference_kt,
                              self.reference_kt+self.pressure_gain*(pressure-self.cold_pressure))
 
-    def step(self, dt, heights, targets):
+    def jounce_forces(self, longitudinal, lateral, brake_reaction):
+        """Horizontal tyre forces and upright brake moments acting through the linkages."""
+        result = []
+        for axle, a in enumerate(self.axles):
+            i = 2*axle
+            left = (a.hub_forward_per_m*longitudinal[i] - a.contact_inboard_per_m*lateral[i]
+                    + a.upright_pitch_per_m*brake_reaction[i])
+            right = (a.hub_forward_per_m*longitudinal[i+1] + a.contact_inboard_per_m*lateral[i+1]
+                     + a.upright_pitch_per_m*brake_reaction[i+1])
+            if a.flex_share:
+                # Replace the rigid upright's differential contribution with the
+                # measured hinge-axis moment for the fraction carried by subframe roll.
+                moment = ((lateral[i]+lateral[i+1])*a.flex_height_over_track
+                          - .5*a.flex_axis_rake*(longitudinal[i]-longitudinal[i+1]))
+                split = a.flex_share*(moment - .5*(left-right))
+                left += split
+                right -= split
+            result.extend((left, right))
+        return result
+
+    def step(self, dt, heights, targets, jounce_forces=None):
         if not self.ready:
             self.initialize(heights)
         start = self.road
@@ -191,12 +223,12 @@ class SuspensionDynamics:
         old_dz = self.body_vertical_velocity_mps
         for i in range(n):
             road = [u-self.datum + (i+1)*h*v for u,v in zip(start,speed)]
-            self._step(h, road, speed, targets)
+            self._step(h, road, speed, targets, jounce_forces)
         self.road = tuple(heights)
         self.vertical_acceleration = (self.body_vertical_velocity_mps-old_dz)/dt
         return self.loads
 
-    def _step(self, h, road, road_speed, targets):
+    def _step(self, h, road, road_speed, targets, jounce_forces=None):
         q = np.array((self.z,self.pitch_rad,self.roll_rad,*self.hub))
         v = np.array((self.dz,self.dp,self.dr,*self.dhub))
         travel = self.B @ q
@@ -225,6 +257,8 @@ class SuspensionDynamics:
         external = -self.B.T @ springs
         external[:3] -= self.arm.T @ (targets-self.nominal)
         external[3:] -= self.nominal
+        if jounce_forces is not None:
+            external += self.B.T @ jounce_forces
         system = self.mass + h*D + h*h*K
         rhs = h*external - h*h*(K @ v)
         for _ in range(5):

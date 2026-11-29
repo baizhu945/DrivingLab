@@ -159,12 +159,15 @@ class Conditions:
                        wind_x_kmh=wx, wind_z_kmh=wz, air_density_kg_m3=density,
                        grip=defaults.grip if grip is None else grip / 100,
                        sun_angle_deg=number(race.get("LIGHTING", {}), "SUN_ANGLE", -180, 180))
-        local = Path(library) / "reference-conditions.json"
-        if local.is_file():
+        fingerprint = race_fingerprint(race)
+        for local in (Path(library) / "reference-conditions" / (fingerprint + ".json"),
+                      Path(library) / "reference-conditions.json"):
+            if not local.is_file():
+                continue
             try:
                 recorded = json.loads(local.read_text(encoding="utf-8"))
-                if isinstance(recorded, dict) and recorded.get("race_fingerprint") == race_fingerprint(race):
-                    result = result.with_measurements(recorded["conditions"])
+                if isinstance(recorded, dict) and recorded.get("race_fingerprint") == fingerprint:
+                    return result.with_measurements(recorded["conditions"])
             except (OSError, TypeError, ValueError, KeyError):
-                pass
+                continue
         return result

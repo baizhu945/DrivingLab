@@ -204,15 +204,19 @@ class AcParameterTests(unittest.TestCase):
         self.write("balance.lut", ".1 .3\n.1 .4 .4\n.3 .4 .4")
         self.write("aero.ini", "[WING_0]\n[MAP_0]\nMAP_CL_RH=area.lut\nMAP_CD_RH=area.lut\n"
                    "MAP_BALANCE_RH=balance.lut\nMAP_SPEED_CL=(0=.2|80=1)\n"
-                   "MAP_YAW_CD=(-10=1|0=1|10=1.1)\nMAP_YAW_CL=(-10=1|0=1|10=.5)\n"
+                   "DRAG_OFFSET=.2,.3\nDRAG_OFFSET_Z=(|0=.4|1=.4|)\nMAP_YAW_CD=(-10=1|0=1|10=1.1)\nMAP_YAW_CL=(-10=1|0=1|10=.5)\n"
                    "MAP_YAW_BALANCE=(-10=0|0=0|10=.1)\n"
                    "[WING_1]\nCHORD=1\nSPAN=1\nLUT_AOA_CD=(0=.4)\nLUT_AOA_CL=(0=.2)")
         raw = vehicle_configuration(self.root)
         params = Parameters.from_config(raw)
         self.assertEqual(len(params.aero_yaw_maps), 1)
+        self.assertEqual(params.aero_yaw_maps[0].drag_point_m, (.2, .3, .4))
         for speed, angle, expected in ((80, 0, (2.4,.9,1.3)), (80, 10, (2.6,.6,.6)),
                                        (80, -10, (2.4,.9,1.3)), (40, 10, (2.6,.4,.4))):
             np.testing.assert_allclose(params.aero_areas(speed, angle), expected)
+        # At broadside the conventional wing loses its forward dynamic pressure.
+        # The mapped wing still generates its authored yaw-dependent downforce.
+        np.testing.assert_allclose(params.aero_areas(80, 90, axial_fraction=0.), (2.6, .5, .5))
         params = Parameters.from_config(vehicle_configuration(self.root, {"drag_area_m2": .8}))
         np.testing.assert_allclose(params.aero_areas(80, 10), (.8,.6,.6))
 
@@ -244,5 +248,7 @@ class AcParameterTests(unittest.TestCase):
         self.assertAlmostEqual(mapped["aero_speed_curve"][0][2], 0.0)
         self.assertAlmostEqual(mapped["aero_speed_curve"][-1][2], 2.0)
         self.assertAlmostEqual(mapped["aero_speed_curve"][-1][3], 3.0)
+        np.testing.assert_allclose(Parameters.from_config(mapped).aero_areas(90, 90, axial_fraction=0.),
+                                   (2.5, 2., 3.))
         override = vehicle_configuration(self.root, {"drag_area_m2": 0.4})
         self.assertTrue(all(row[1] == 0.4 for row in override["aero_speed_curve"]))

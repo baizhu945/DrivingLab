@@ -67,6 +67,7 @@ class AeroYawMap:
     speed: tuple
     yaw: tuple
     enabled: tuple
+    drag_point_m: tuple = (0., 0., 0.)
 
     @classmethod
     def from_config(cls, spec):
@@ -76,6 +77,7 @@ class AeroYawMap:
             curves = [tuple(tuple(float(x) for x in row) for row in spec[name])
                       for name in ("speed", "yaw")]
             enabled = tuple(spec.get("enabled", (True, True, True)))
+            point = tuple(map(float, spec.get("drag_point_m", (0., 0., 0.))))
         except (TypeError, ValueError, KeyError) as error:
             raise ValueError("Invalid wing yaw map") from error
         for curve in curves:
@@ -86,17 +88,23 @@ class AeroYawMap:
             raise ValueError("Expected three Boolean drag/front/rear yaw switches")
         if any(row[0] < 0 or row[1] < 0 for row in curves[0]) or any(row[2] < 0 for row in curves[1]):
             raise ValueError("Wing speed, drag area and drag multiplier must be nonnegative")
-        return cls(*curves, enabled)
+        if len(point) != 3 or not all(map(math.isfinite, point)):
+            raise ValueError("Expected a finite left/up/forward drag point")
+        return cls(*curves, enabled, point)
 
-    def delta(self, speed, yaw):
+    def delta(self, speed, yaw, axial_fraction=1.):
+        return self.response(speed, yaw, axial_fraction)[:3]
+
+    def response(self, speed, yaw, axial_fraction):
         # Balance is an addition to the front fraction. Moving the pressure centre
         # transfers lift between axles without creating any net vertical force.
         drag, front, rear = sample(self.speed, speed)
         lift_mult, drag_mult, balance_shift = sample(self.yaw, yaw)
         transferred = (front + rear) * lift_mult * balance_shift
         return (drag * (drag_mult-1) if self.enabled[0] else 0.,
-                front * (lift_mult-1) + transferred if self.enabled[1] else 0.,
-                rear * (lift_mult-1) - transferred if self.enabled[2] else 0.)
+                front * (lift_mult-axial_fraction) + transferred if self.enabled[1] else 0.,
+                rear * (lift_mult-axial_fraction) - transferred if self.enabled[2] else 0.,
+                drag * drag_mult if self.enabled[0] else 0.)
 
 
 @dataclass(frozen=True)
@@ -241,15 +249,30 @@ class Parameters:
     front_tyre_temp_curve: tuple = ()
     rear_tyre_temp_curve: tuple = ()
 
-    def aero_areas(self, speed_kmh, wind_yaw_deg):
+    def aero_areas(self, speed_kmh, wind_yaw_deg, axial_fraction=1.):
+        return self.aero_response(speed_kmh, wind_yaw_deg, axial_fraction)[:3]
+
+    def aero_response(self, speed_kmh, wind_yaw_deg, axial_fraction):
+        """Effective areas relative to horizontal airspeed dynamic pressure.
+
+        Conventional downforce uses the wind along the car. A mapped wing
+        already accounts for incidence through its yaw reduction curve.
+        """
         drag, front, rear = (sample(self.aero_speed_curve, speed_kmh) if self.aero_speed_curve else
                              (self.drag_area_m2, self.front_lift_area_m2, self.rear_lift_area_m2))
+        front *= axial_fraction
+        rear *= axial_fraction
+        left = up = forward = 0.
         for wing in self.aero_yaw_maps:
-            d, f, r = wing.delta(speed_kmh, wind_yaw_deg)
+            d, f, r, mapped_drag = wing.response(speed_kmh, wind_yaw_deg, axial_fraction)
+            x, y, z = wing.drag_point_m
+            left += x * mapped_drag
+            up += y * mapped_drag
+            forward += z * mapped_drag
             drag += d
             front += f
             rear += r
-        return max(0., drag), front, rear
+        return max(0., drag), front, rear, left, up, forward
 
     def cg_plan_offset(self, heading):
         sn, cs = math.sin(heading), math.cos(heading)
@@ -443,6 +466,7 @@ class Vehicle:
         self.road_heights = None
         self.surface_grip = (1.,) * 4
         self.road_gradient = (0., 0.)
+        self.surface_normals = None
         self.temperature_c = float(self.blankets_temperature_c)
         self.tyre_temperatures_c = [self.temperature_c] * 4
         self.tyre_surface_temperatures_c = [self.temperature_c] * 4
@@ -460,6 +484,9 @@ class Vehicle:
         self.wheel_slip_ratio = [0.] * 4
         self.wheel_angular_speed_rad_s = [0.] * 4
         self.wheel_rotation_rad = [0.] * 4
+        self.brake_reaction = [0.] * 4
+        self.spin_axes = ((0., 1.),) * 4
+        self.spin_pitch_transfer = self.spin_roll_transfer = 0.
         self.front_lateral_force_n = self.rear_lateral_force_n = 0.0
         self.longitudinal_force_n = 0.0
         self.wheel_longitudinal_force_n = self.wheel_lateral_force_n = (0.,) * 4
@@ -486,6 +513,28 @@ class Vehicle:
         front = (sample(p.steering_camber_curve, steer) if p.steering_camber_curve else
                  (math.radians(p.front_static_camber_deg),) * 2)
         return (*front, math.radians(p.rear_static_camber_deg), math.radians(p.rear_static_camber_deg))
+
+    def contact_camber(self, steer_basis):
+        """Project each spindle on its patch normal, including the camber gain in jounce."""
+        vertical = self.suspension
+        if self.surface_normals is None or vertical is None or not vertical.ready:
+            return self.wheel_camber_rad
+        sh, ch = math.sin(self.heading), math.cos(self.heading)
+        sp, cp = math.sin(vertical.pitch_rad), math.cos(vertical.pitch_rad)
+        sr, cr = math.sin(vertical.roll_rad), math.cos(vertical.roll_rad)
+        angles = []
+        for i, ((nx, ny, nz), (sa, ca)) in enumerate(zip(self.surface_normals, steer_basis)):
+            left = ch*nx - sh*nz
+            forward = sh*nx + ch*nz
+            upright = cp*ny - sp*forward
+            side_dot = ca*(cr*left + sr*upright) - sa*(sp*ny + cp*forward)
+            up_dot = cr*upright - sr*left
+            travel = vertical.static_travel[i] + vertical.travel_m[i]
+            tilt = self.wheel_camber_rad[i] + vertical.corners[i].camber_per_m*travel
+            outside = 1. if i % 2 == 0 else -1.
+            proj = math.sin(tilt)*up_dot - outside*math.cos(tilt)*side_dot
+            angles.append(math.asin(clamp(proj, -1., 1.)))
+        return tuple(angles)
 
     def road_wheel_angles(self, steer_deg):
         return wheel_angles(self.parameters, clamp(steer_deg, -self.steer_lock, self.steer_lock),
@@ -514,18 +563,23 @@ class Vehicle:
         air_v = self.v - wind_x*cs + wind_z*sn
         air_speed = math.hypot(air_u, air_v)
         wind_yaw = math.degrees(math.atan2(air_v, air_u)) if p.aero_yaw_maps else 0.
-        drag_area, lift_front, lift_rear = p.aero_areas(3.6 * air_speed, wind_yaw)
-        q = .5 * self.air_density * air_u**2
+        axial_fraction = (air_u / air_speed)**2 if air_speed else 1.
+        drag_area, lift_front, lift_rear, drag_left, drag_up, drag_forward = p.aero_response(
+            3.6 * air_speed, wind_yaw, axial_fraction)
+        q = .5 * self.air_density * air_speed**2
         grade, crossfall = self.road_gradient
         weight = p.mass_kg * GRAVITY / math.sqrt(1 + grade**2 + crossfall**2)
-        drag = .5 * self.air_density * drag_area * air_speed
+        flow = .5 * self.air_density * air_speed
+        drag = drag_area * flow
         net_fx = -drag*air_u - weight*grade
         net_fy = -drag*air_v - weight*crossfall
-        moment_z = 0.
+        moment_z = flow * (drag_left*air_u - drag_forward*air_v)
         # Only forces with a lever arm about the CG transfer load. Gravity and
         # drag applied at the CG can accelerate the car without pitching it.
-        pitch_transfer = p.cg_height_m * sum(self.wheel_longitudinal_force_n)
-        roll_transfer = p.cg_height_m * sum(self.wheel_lateral_force_n)
+        pitch_transfer = p.cg_height_m * sum(self.wheel_longitudinal_force_n) + self.spin_pitch_transfer
+        roll_transfer = p.cg_height_m * sum(self.wheel_lateral_force_n) + self.spin_roll_transfer
+        pitch_transfer += flow * air_u * drag_up
+        roll_transfer += flow * air_v * drag_up
         for fin in p.aero_fins:
             fx, fy = fin.forces(air_u, air_v, self.yaw_rate, self.air_density)
             net_fx += fx
@@ -542,8 +596,11 @@ class Vehicle:
         left_rear = clamp(rear_load/2 - roll_transfer*(1-front_roll)/tracks[1], 0., rear_load)
         self.wheel_load_n = (left_front, front_load-left_front, left_rear, rear_load-left_rear)
         if road is not None:
-            self.wheel_load_n = self.suspension.step(h, road, self.wheel_load_n)
+            jounce = self.suspension.jounce_forces(self.wheel_longitudinal_force_n,
+                                                  self.wheel_lateral_force_n, self.brake_reaction)
+            self.wheel_load_n = self.suspension.step(h, road, self.wheel_load_n, jounce)
         contact_x, contact_y = [], []
+        spin_pitch_transfer = spin_roll_transfer = previous_left = previous_forward = 0.
         for i, ((sa, ca), radius, drive, load) in enumerate(zip(steer_basis, radii, drive_forces, self.wheel_load_n)):
             axle = i//2
             tyre = self.tyres[axle]
@@ -572,6 +629,7 @@ class Vehicle:
             stiffness = 3*cap_y/peak_tangent if peak_tangent else tyre.stiffness
             low_speed = max(.5, 4*h*stiffness*(1/p.mass_kg + lever**2/p.yaw_inertia_kgm2))
             slip = -math.atan2(side, max(abs(roll), low_speed))
+            gain = 1.
             if tyre.relaxation > 0:
                 gain = -math.expm1(-max(1., abs(roll))*h / tyre.relaxation)
                 slip = self.wheel_slip_angle_rad[i] + gain * (slip - self.wheel_slip_angle_rad[i])
@@ -597,11 +655,27 @@ class Vehicle:
                                    + tyre.pressure_rolling_coefficient_per_psi * pressure_loss)
             resistance = (.5 * p.brake_force_n * brake * bias * radius + rolling_loss*arm) / free_radius
             fx, fy, spin = tyre.contact(old_spin, roll, free_radius, drive, resistance,
-                                       cap_x, cap_y, tangent, h, arm=arm, peak_tangent=peak_tangent, load=load)
+                                       cap_x, cap_y, tangent, h, arm=arm, peak_tangent=peak_tangent, load=load,
+                                       previous_slip=self.wheel_slip_ratio[i], slip_gain=gain)
             radius = free_radius
             self.wheel_angular_speed_rad_s[i] = spin
+            old_sa, old_ca = self.spin_axes[i]
+            inertia = tyre.inertia
+            previous_left += old_ca*inertia*old_spin
+            previous_forward -= old_sa*inertia*old_spin
+            spin_pitch_transfer += inertia*(ca*spin-old_ca*old_spin)/h
+            spin_roll_transfer += inertia*(sa*spin-old_sa*old_spin)/h
+            # Outboard brakes react at the upright. When fully locked, only the
+            # torque actually required to hold it acts on the suspension.
+            brake_limit = .5*p.brake_force_n*brake*bias*radii[i]
+            torque = drive*free_radius - fx*arm + tyre.inertia*(old_spin-spin)/h
+            self.brake_reaction[i] = clamp(torque, -brake_limit, brake_limit)
             self.wheel_rotation_rad[i] += .5 * (old_spin + spin) * h
-            self.wheel_slip_ratio[i] = (spin*radius-roll)/max(abs(roll), 1.)
+            rolling_slip = (spin*radius-roll)/max(abs(roll), 1.)
+            if tyre.inertia and peak_tangent and cap_x and cap_y:
+                self.wheel_slip_ratio[i] += gain * (rolling_slip - self.wheel_slip_ratio[i])
+            else:
+                self.wheel_slip_ratio[i] = rolling_slip
             if peak_tangent:
                 self.wheel_normalized_slip[i] = math.hypot(self.wheel_slip_ratio[i]*tyre.cx_mult,
                                                           tangent) / peak_tangent
@@ -644,6 +718,12 @@ class Vehicle:
                     - p.cooling_rate_per_s*(temp-self.ambient_temperature_c)
                     - p.road_heat_transfer_per_s*(temp-self.road_temperature_c))
                 self.tyre_surface_temperatures_c[i] = self.tyre_temperatures_c[i]
+        # Changing the spin magnitude or the spindle direction takes angular
+        # momentum from the chassis. Include the inertial derivative on the
+        # rotating vehicle axes, using the same step as the tyre contact force.
+        self.spin_pitch_transfer = spin_pitch_transfer + self.yaw_rate*previous_forward
+        self.spin_roll_transfer = spin_roll_transfer + self.yaw_rate*previous_left
+        self.spin_axes = steer_basis
         self.wheel_longitudinal_force_n = tuple(contact_x)
         self.wheel_lateral_force_n = tuple(contact_y)
         self.front_lateral_force_n, self.rear_lateral_force_n = sum(contact_y[:2]), sum(contact_y[2:])
@@ -695,6 +775,7 @@ class Vehicle:
         self.wheel_camber_rad = self.camber_angles(steer)
         self.wheel_steer_rad = wheel_angles(self.parameters, steer, tracks[0])
         steer_basis = tuple((math.sin(angle), math.cos(angle)) for angle in self.wheel_steer_rad)
+        self.wheel_camber_rad = self.contact_camber(steer_basis)
         substeps = max(1, math.ceil(self.dt / .002))
         h = self.dt/substeps
         road = None

@@ -21,6 +21,38 @@ def suspension(**changes):
 
 
 class SuspensionTests(unittest.TestCase):
+    def test_horizontal_force_and_brake_reaction_at_flexible_axle(self):
+        from dataclasses import replace
+        base = suspension()
+        front = replace(base.front_suspension, hub_forward_per_m=.08,
+                        contact_inboard_per_m=-.06, upright_pitch_per_m=-.4,
+                        flex_share=.75, flex_height_over_track=.2, flex_axis_rake=-.1)
+        model = SuspensionDynamics(replace(base, front_suspension=front))
+        forward, lateral, brakes = (100., -200., 0., 0.), (800., 400., 0., 0.), (10., 20., 0., 0.)
+        left = .08*100 + .06*800 - .4*10
+        right = .08*(-200) - .06*400 - .4*20
+        hinge = .2*(800+400) + .05*(100+200)
+        forces = model.jounce_forces(forward, lateral, brakes)
+        self.assertAlmostEqual(sum(forces), left + right)
+        self.assertAlmostEqual(.5*(forces[0]-forces[1]), .25*(left-right)*.5 + .75*hinge)
+        self.assertEqual(forces[2:], [0., 0.])
+
+    def test_camber_follows_contact_normal_chassis_roll_and_jounce(self):
+        from dataclasses import asdict
+        cfg = asdict(suspension())
+        cfg["front_suspension"]["camber_per_m"] = -.5
+        car = Vehicle(cfg)
+        car.set_road_heights((0.,)*4)
+        zero, tilted = (0., 1., 0.), (math.sin(.1), math.cos(.1), 0.)
+        car.surface_normals = (tilted, tilted, zero, zero)
+        base = ((0., 1.),)*4
+        np.testing.assert_allclose(car.contact_camber(base)[:2],
+                                   [-.1-.5*car.suspension.static_travel[0],
+                                    .1-.5*car.suspension.static_travel[1]], atol=1.e-7)
+        car.suspension.roll_rad = -.1
+        np.testing.assert_allclose(car.contact_camber(base)[:2],
+                                   [-.5*x for x in car.suspension.static_travel[:2]], atol=1.e-7)
+
     def test_stationary_flat_and_bank_start_in_equilibrium_after_reset(self):
         model = SuspensionDynamics(suspension())
         for heights in [(20.,)*4,(21.09,21.03,20.84,20.78)]:

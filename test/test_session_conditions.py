@@ -54,6 +54,26 @@ class ConditionsTest(unittest.TestCase):
             self.assertIsNone(changed.sun_direction)
             self.assertEqual(changed.wind_x_kmh, -10)
 
+    def test_multiple_reference_conditions_select_only_the_matching_race(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            car, track = root / "car", root / "track"
+            directory = root / "reference-conditions"
+            directory.mkdir()
+            def weather(speed):
+                (root / "race.ini").write_text(f"[RACE]\nMODEL=car\nTRACK=track\n[WIND]\n"
+                                               f"SPEED_KMH_MIN={speed}\nSPEED_KMH_MAX={speed}\nDIRECTION_DEG=0")
+                return race_fingerprint(matched_race(root, car, track))
+            for speed in (4, 12):
+                key = weather(speed)
+                (directory / (key + ".json")).write_text(json.dumps(dict(
+                    race_fingerprint=key, conditions={"wind_x_kmh": speed / 2})))
+            for speed in (12, 4, 20):
+                weather(speed)
+                result = Conditions.for_session(root, car, track)
+                self.assertEqual(result.wind_x_kmh, 0 if speed == 20 else speed / 2)
+                self.assertEqual(result.wind_z_kmh, -speed)
+
     def test_selected_skin_and_camera_use_the_local_names(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -101,7 +101,50 @@ class ContactTests(unittest.TestCase):
         cold = tyre.capacities(2000, 20, 1, pressure=18)
         fast = tyre.capacities(2000, 20, 1, speed=30, pressure=18)
         self.assertLess(fast[0], cold[0])
-        self.assertLess(cold[0], optimum[0])
+        self.assertAlmostEqual(cold[0] / optimum[0], 1 / (1 + .015 * 4))
+        self.assertEqual(cold, tyre.capacities(2000, 20, 1, pressure=26))
+
+    def test_longitudinal_relaxation_consistently_solves_braked_wheel_and_tyre(self):
+        tyre = Vehicle({"front_wheel_inertia_kgm2": .6, "front_tyre_peak_angle_deg": 8.}).tyres[0]
+        dt, radius, roll = .005, .3, 14.
+        previous, gain = .04, .2
+        fx, _, speed = tyre.contact(roll/radius, roll, radius, 700., 0., 1400., 1400.,
+                                   0., dt, previous_slip=previous, slip_gain=gain)
+        self.assertAlmostEqual(tyre.inertia*(speed-roll/radius)/dt, radius*(700.-fx), places=5)
+        strain = previous*(1.-gain) + gain*(speed*radius-roll)/roll
+        expected = 1400.*tyre._friction(strain*tyre.inverse_peak*tyre.cx_mult)[0]
+        self.assertAlmostEqual(fx, expected, places=4)
+        fx, _, stopped = tyre.contact(0., roll, radius, 0., 5000., 1400., 1400.,
+                                      0., dt, previous_slip=previous, slip_gain=gain)
+        self.assertEqual(stopped, 0.)
+        locked = previous*(1.-gain)-gain
+        expected = -1400.*tyre._friction(abs(locked)*tyre.inverse_peak*tyre.cx_mult)[0]
+        self.assertAlmostEqual(fx, expected, places=6)
+
+    def test_accelerating_wheel_inertia_reacts_on_axle_loads(self):
+        car = Vehicle({"friction_coefficient": 0., "rolling_resistance_coefficient": 0.,
+                       "front_wheel_inertia_kgm2": .6, "rear_wheel_inertia_kgm2": .6}, dt=.001)
+        # A rolling initial condition has no reaction until the angular momentum changes.
+        car.wheel_angular_speed_rad_s[:] = (40.,)*4
+        drive = dict(steer_deg=0., throttle=0., brake=0.)
+        car.step(**drive)
+        self.assertAlmostEqual(car.spin_pitch_transfer, 0.)
+        car.step(**drive, wheel_torques=(50.,)*4)
+        self.assertAlmostEqual(car.spin_pitch_transfer, 200.)
+        result = car.step(**drive, wheel_torques=(50.,)*4)
+        front = sum(result['wheel_load_n'][:2])
+        weight = car.parameters.mass_kg * 9.80665
+        self.assertAlmostEqual(front, weight*car.parameters.front_weight_fraction - 200./car.parameters.wheelbase_m)
+        # Calipers decelerating freely spinning wheels react in the opposite direction.
+        car.step(0., 0., 1.)
+        self.assertLess(car.spin_pitch_transfer, 0.)
+        # The rolling wheel axes precess as the vehicle yaws, even at fixed wheel speed.
+        car.reset(0., 0., 0.)
+        car.wheel_angular_speed_rad_s[:] = (40.,)*4
+        car.yaw_rate = .5
+        car.step(**drive)
+        self.assertAlmostEqual(car.spin_roll_transfer, 4 * .6 * 40 * .5)
+
 
     def test_combined_slip_peak_sliding_limit_and_wheel_momentum(self):
         sim = Vehicle({"front_wheel_inertia_kgm2": .6, "front_tyre_peak_angle_deg": 8,
