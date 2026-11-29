@@ -70,8 +70,10 @@ def race_theme(window):
     style.configure("TLabel", background=BASE)
     style.configure("Card.TFrame", background=CARD)
     style.configure("Card.TLabel", background=CARD, foreground=TEXT)
+    style.configure("Card.TCheckbutton", background=CARD)
     style.configure("TButton", background="#353941", padding=(10, 5), borderwidth=0)
     style.map("TButton", background=[("active", "#494e58")], foreground=[("disabled", "#858993")])
+    style.configure("Compact.TButton", padding=(8, 3))
     style.configure("Launch.TButton", background=RED, foreground="white", padding=(22, 8))
     style.map("Launch.TButton", background=[("disabled", "#4c3940"), ("active", ACTIVE)])
     style.configure("TNotebook", tabmargins=(0, 0, 0, 0), borderwidth=0)
@@ -161,9 +163,10 @@ class LibraryList:
             self.listbox.see(index)
 
 
-def choose_content(library, start, preferred=None, *, session_start=None, controls_path=None):
+def choose_content(library, start, preferred=None, *, session_start=None, controls_path=None, environment_locked=False):
     """Return the newly loaded simulation, or None after closing the launcher."""
     from driving_lab.ui.bindings_ui import build_bindings_page
+    from driving_lab.ui.environment_ui import EnvironmentPage
     from driving_lab.ui.garage_setup import build_setup_page
     from driving_lab.ui.session_pages import AppsPage, LapsPage
 
@@ -190,12 +193,16 @@ def choose_content(library, start, preferred=None, *, session_start=None, contro
     book = ttk.Notebook(body)
     book.grid(row=1, column=0, sticky="nsew")
     session = ttk.Frame(book, padding=(0, 10, 0, 0))
+    book.add(session, text="驾驶")
+    environment = None
+    if session_start and not environment_locked:
+        environment = ttk.Frame(book, padding=12)
+        book.add(environment, text="环境")
     controls = ttk.Frame(book, padding=8)
     setup = ttk.Frame(book, padding=8)
     plugins = ttk.Frame(book, padding=12)
     history = ttk.Frame(book, padding=12)
-    for page, title in ((session, "驾驶"), (controls, "按键绑定"), (setup, "车辆调校"),
-                        (plugins, "插件"), (history, "圈速记录")):
+    for page, title in ((controls, "按键绑定"), (setup, "车辆调校"), (plugins, "插件"), (history, "圈速记录")):
         book.add(page, text=title)
     setup_page = build_setup_page(setup, library)
     controls_ready = False
@@ -240,6 +247,7 @@ def choose_content(library, start, preferred=None, *, session_start=None, contro
     initial = read_selection(prefs_path)
     if preferred:
         initial.update(preferred)
+    environment_page = EnvironmentPage(environment, initial.get("environment")) if environment is not None else None
     saved_volume = selection_volume(initial)
     volume = tk.DoubleVar(value=saved_volume)
     saved_shadows, saved_scale = selection_graphics(initial)
@@ -285,7 +293,7 @@ def choose_content(library, start, preferred=None, *, session_start=None, contro
               command=lambda v: volume_label.configure(text=f"{round(float(v))}%")).pack(side="left")
     volume_label.pack(side="left", padx=(4, 0))
     graphics = ttk.Frame(session)
-    graphics.grid(row=2, column=0, columnspan=2, sticky="w")
+    graphics.grid(row=2, column=0, columnspan=2, sticky="ew")
     ttk.Label(graphics, text="3D 渲染比例").pack(side="left", padx=(0, 8))
     scale_box = ttk.Combobox(graphics, state="readonly", width=7, values=[f"{n}%" for n in RENDER_SCALES])
     scale_box.current(RENDER_SCALES.index(saved_scale))
@@ -294,6 +302,11 @@ def choose_content(library, start, preferred=None, *, session_start=None, contro
     shadow_box = ttk.Combobox(graphics, state="readonly", width=7, values=list(SHADOW_LABELS.values()))
     shadow_box.current(tuple(SHADOW_LABELS).index(saved_shadows))
     shadow_box.pack(side="left")
+    if environment_page is not None:
+        ttk.Button(graphics, textvariable=environment_page.summary, style="Compact.TButton",
+                   command=lambda: book.select(environment)).pack(side="right", padx=(8, 0))
+    elif environment_locked:
+        ttk.Label(graphics, text="环境 · 命令行指定").pack(side="right", padx=(8, 0))
     ttk.Label(session, textvariable=driving_hint, justify="left", wraplength=680).grid(
         row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
     available_spawns = []
@@ -313,6 +326,7 @@ def choose_content(library, start, preferred=None, *, session_start=None, contro
     pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="model-preview")
     jobs = {}
     current = {}
+    poll_after = None
 
     def schedule(name, function, *args):
         old = jobs.pop(name, None)
@@ -339,6 +353,7 @@ def choose_content(library, start, preferred=None, *, session_start=None, contro
             show_driving_keys()
 
     def poll_jobs():
+        nonlocal poll_after
         for name, future in list(jobs.items()):
             if not future.done():
                 continue
@@ -363,7 +378,7 @@ def choose_content(library, start, preferred=None, *, session_start=None, contro
                     spawn.set("没有可用起点")
             else:
                 panels[name].show_preview(value, "暂无模组预览")
-        window.after(60, poll_jobs)
+        poll_after = window.after(60, poll_jobs)
 
     def current_keys():
         return {kind: panel.selection().key for kind, panel in panels.items()
@@ -409,12 +424,19 @@ def choose_content(library, start, preferred=None, *, session_start=None, contro
             notice("请选择车辆、赛道和有效的起始位置。")
             return
         where = available_spawns[index]
+        weather = None
+        if environment_page is not None:
+            try:
+                weather = environment_page.selection()
+            except ValueError:
+                book.select(environment)
+                return
         status.set("正在载入驾驶会话…")
         window.configure(cursor="watch")
         window.update_idletasks()
         try:
             if session_start:
-                result = session_start(car, track, where, setup_page.vehicle_config())
+                result = session_start(car, track, where, setup_page.vehicle_config(), weather)
             else:
                 result = start(car, track)
         except MemoryError:
@@ -431,7 +453,12 @@ def choose_content(library, start, preferred=None, *, session_start=None, contro
             result.args.volume = level
             result.args.shadows = shadows
             result.args.render_scale = scale
-        write_selection(prefs_path, dict(current_keys(), spawn=where, volume=level, shadows=shadows, render_scale=scale))
+        selection = dict(current_keys(), spawn=where, volume=level, shadows=shadows, render_scale=scale)
+        if weather is not None:
+            selection["environment"] = weather.to_selection()
+        elif "environment" in initial:
+            selection["environment"] = initial["environment"]
+        write_selection(prefs_path, selection)
         window.destroy()
 
     def refresh_current(event=None):
@@ -459,5 +486,7 @@ def choose_content(library, start, preferred=None, *, session_start=None, contro
         cars.listbox.focus_set()
         window.mainloop()
     finally:
+        if poll_after is not None:
+            window.after_cancel(poll_after)
         pool.shutdown(wait=False, cancel_futures=True)
     return result

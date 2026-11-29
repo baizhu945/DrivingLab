@@ -2,6 +2,7 @@
 local sources, configs = ...
 local function vec(x, y, z) return {x=x or 0, y=y or 0, z=z or 0} end
 local wheels, car, physics = {}, {index=0, ballast=0, isAIControlled=false}, {}
+local sim = {}
 car.wheels = {}
 for i=0,3 do wheels[i], car.wheels[i] = {}, {} end
 physics.wheels, physics.controllerInputs = wheels, {}
@@ -10,7 +11,8 @@ local function finite(x) return type(x) == 'number' and x == x and math.abs(x) <
 local ac = {Wheel={FrontLeft=0,FrontRight=1,RearLeft=2,RearRight=3}, INIConfig={}}
 function ac.accessCarPhysics() return physics end
 function ac.getCar(index) if index == 0 then return car end end
-function ac.getSim() return {dt=physics.dt, time=time} end
+function ac.getSim() return sim end
+function ac.getWindVelocity() return sim.windVelocity end
 function ac.awakeCarPhysics() end -- the planar solver has no sleep state
 function ac.log() end
 function ac.setMessage(title, text, kind, duration)
@@ -117,6 +119,8 @@ end
 
 local function update(frame, initializing)
   time=frame.time
+  sim.dt, sim.time = frame.physics.dt, time
+  for k,v in pairs(frame.weather) do sim[k]=v end
   for k,v in pairs(frame.car) do
     if k~='wheels' then car[k]=v end
   end

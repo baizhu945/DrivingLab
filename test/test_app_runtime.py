@@ -98,6 +98,22 @@ class AppRuntimeTests(unittest.TestCase):
         app.update(self.state, .01, {})
         self.assertEqual(app.window("windowMain")[0]["label"], "45.0 43.0 42.0 40.0 0.125 0.76")
 
+    def test_app_observes_physical_weather_at_load_and_update(self):
+        self.state.ambient_temperature_c = 32
+        self.state.road_temperature_c = 41
+        self.state.wind_world_mps = (2., 0.)
+        app = self.start("""
+            assert(ac.getSim().ambientTemperature==32)
+            function script.windowMain()
+              local sim, wind = ac.getSim(), ac.getWindVelocity()
+              ui.text(string.format('%.1f %.1f %.1f %.1f %.1f',sim.ambientTemperature,
+                sim.roadTemperature, sim.windDirectionDeg, wind.z, sim.windVelocityKmh.y))
+            end
+        """)
+        self.state.wind_world_mps = (0., -2.)
+        app.update(self.state, .01, {})
+        self.assertEqual(app.window("windowMain")[0]["label"], "32.0 41.0 0.0 -2.0 -7.2")
+
     def test_window_tabs_and_input(self):
         app = self.start("""
             local value='initial'

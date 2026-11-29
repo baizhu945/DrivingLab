@@ -73,6 +73,7 @@
 !/src/driving_lab/ui/__init__.py
 !/src/driving_lab/ui/app_overlay.py
 !/src/driving_lab/ui/bindings_ui.py
+!/src/driving_lab/ui/environment_ui.py
 !/src/driving_lab/ui/garage_setup.py
 !/src/driving_lab/ui/launcher.py
 !/src/driving_lab/ui/launcher_preview.py

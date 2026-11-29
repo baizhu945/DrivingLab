@@ -16,7 +16,7 @@ from driving_lab.inputs.controls import CSVDriver, ExternalDriver, PythonDriver
 from driving_lab.content.kn5 import load_kn5
 from driving_lab.tracks.lap_timing import DeclaredPenalties, LapTiming
 from driving_lab.plugins.session_apps import SessionApps
-from driving_lab.session_conditions import Conditions, matched_race, number, selected_skin
+from driving_lab.session_conditions import Conditions, EnvironmentSettings, matched_race, number, selected_skin
 from driving_lab.tracks.track_rules import TrackRules
 from driving_lab.tracks.track import Track
 from driving_lab.physics.vehicle import GRAVITY, Parameters, Vehicle
@@ -74,7 +74,10 @@ class Simulation:
         self.steer_lock_deg = self.vehicle.steer_lock
         self.csv = CSVDriver(args.csv) if args.csv else None
         self.use_scripted_input = bool(self.csv or args.controller or args.external)
-        self.conditions = Conditions.for_session(self.root, car_dir, args.track_dir, getattr(args, "conditions", None), race)
+        self.conditions = Conditions.for_session(
+            self.root, car_dir, args.track_dir, getattr(args, "conditions", None), race,
+            environment=getattr(args, "environment", None),
+        )
         self.conditions.apply(self.vehicle)
         self.car_dir = car_dir
         if args.mesh:
@@ -335,7 +338,9 @@ def start_simulation(args):
 
     from driving_lab.ui.launcher import choose_content
 
-    def start(car, track, spawn=None, config=None):
+    explicit_environment = getattr(args, "environment", None)
+
+    def start(car, track, spawn=None, config=None, environment=None):
         options = argparse.Namespace(**vars(args))
         options.mesh = car.mesh
         options.textures = car.textures
@@ -344,6 +349,7 @@ def start_simulation(args):
         options.car_key, options.car_label = car.key, car.label
         options.track_key = track.key
         options.track_dir = track.track_dir
+        options.environment = explicit_environment or environment
         options.window_title = f"Driving Lab — {car.label} · {track.label}"
         return Simulation(options)
 
@@ -352,7 +358,24 @@ def start_simulation(args):
         value = getattr(args, key, None)
         if value is not None:
             preferred[key] = value
-    return choose_content(ContentLibrary(), start, preferred, session_start=start, controls_path=args.controls)
+    return choose_content(ContentLibrary(), start, preferred, session_start=start, controls_path=args.controls,
+                          environment_locked=bool(getattr(args, "conditions", None) or explicit_environment))
+
+
+def parse_environment(parser, args):
+    values = {k: getattr(args, k) for k in ("ambient_c", "road_c", "wind_speed_kmh", "wind_direction_deg")
+              if getattr(args, k) is not None}
+    if args.weather is None and not values:
+        return None
+    if args.conditions is not None:
+        parser.error("--conditions cannot be combined with weather options")
+    mode = args.weather or "custom"
+    if mode != "custom" and values:
+        parser.error("Temperature and wind options require custom weather")
+    try:
+        return EnvironmentSettings(mode=mode, **values)
+    except ValueError as error:
+        parser.error(str(error))
 
 
 def main():
@@ -363,7 +386,15 @@ def main():
     parser.add_argument('--mesh', type=Path, help='external static KN5 car model')
     parser.add_argument('--textures', type=Path, help='local texture overrides')
     parser.add_argument('--vehicle-config', type=Path, help='optional local vehicle parameter JSON')
-    parser.add_argument('--conditions', type=Path, help='optional measured session conditions JSON')
+    weather = parser.add_argument_group('driving conditions')
+    weather.add_argument('--conditions', type=Path, help='measured session conditions JSON')
+    weather.add_argument('--weather', choices=('import', 'ideal', 'custom'),
+                         help='match the AC session, choose 26 °C and calm, or specify the conditions')
+    weather.add_argument('--ambient-temperature', dest='ambient_c', type=float, metavar='CELSIUS')
+    weather.add_argument('--road-temperature', dest='road_c', type=float, metavar='CELSIUS', help='default: estimate from air temperature')
+    weather.add_argument('--wind-speed', dest='wind_speed_kmh', type=float, metavar='KM/H')
+    weather.add_argument('--wind-direction', dest='wind_direction_deg', type=float, metavar='DEGREES',
+                         help='AC convention: 0° toward −Z, 90° toward +X')
     parser.add_argument('--no-car-script', action='store_true', help='use the standard drivetrain with this car')
     parser.add_argument('--headless', action='store_true')
     parser.add_argument('--list-devices', action='store_true')
@@ -377,6 +408,7 @@ def main():
     parser.add_argument('--hz',type=int,default=120)
     add_ui_args(parser)
     args=parser.parse_args()
+    args.environment = parse_environment(parser, args)
     if args.list_devices:
         list_devices()
         return

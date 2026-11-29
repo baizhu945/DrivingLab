@@ -8,7 +8,7 @@ import stat
 import sys
 import time
 
-from driving_lab.plugins.car_script import public_wheels
+from driving_lab.plugins.car_script import public_environment, public_wheels
 from lupa.lua54 import LuaError, LuaRuntime, lua_type
 
 
@@ -201,7 +201,7 @@ class LuaApp:
                     gas=state.throttle_pct / 100, brake=state.brake_pct / 100,
                     clutch=state.clutch_pct / 100, gear=getattr(state, "transmission_gear", state.gear),
                     rpm=getattr(state, "engine_rpm", 0.),
-                    timestamp=state.time_s * 1000, wheels=public_wheels(state),
+                    timestamp=state.time_s * 1000, wheels=public_wheels(state), weather=public_environment(state),
                     position=dict(x=getattr(state, "position_ac_world_x_m", state.x),
                                   y=getattr(state, "position_ac_world_y_m", ground),
                                   z=getattr(state, "position_ac_world_z_m", state.z)),

@@ -7,6 +7,14 @@ from lupa.lua54 import LuaError, LuaRuntime, lua_type
 from driving_lab.ui.garage_setup import read_ini
 
 
+def public_environment(state):
+    x, z = state.wind_world_mps
+    return dict(ambientTemperature=state.ambient_temperature_c, roadTemperature=state.road_temperature_c,
+                roadGrip=state.track_grip, windVelocityKmh=dict(x=x*3.6, y=z*3.6),
+                windDirectionDeg=math.degrees(math.atan2(x, -z)) % 360 if x or z else 0.,
+                windVelocity=dict(x=x, y=0., z=z))
+
+
 def public_wheels(state):
     """CSP's graphics/app wheel angles are degrees; physics-script angles are radians."""
     result = {}
@@ -115,7 +123,7 @@ class CarScript:
             car["velocity"] = vec(*state.chassis_velocity_world_mps)
         car.update(localVelocity=vec(*local_velocity), localAngularVelocity=vec(*angular_velocity),
                    acceleration=local_g)
-        physics = dict(dt=dt, gas=gas, brake=brake, gear=gear,
+        physics = dict(dt=dt, gas=gas, brake=brake, gear=gear, airDensity=state.air_density_kg_m3,
                        # The physics API reports velocity at the chassis origin.
                        localVelocity=vec(*local_velocity), localAngularVelocity=vec(*angular_velocity),
                        gForces=dict(local_g),
@@ -146,7 +154,7 @@ class CarScript:
                              contactPoint=vec(state.x + sn*longitudinal + cs*lateral, state.wheel_contact_height_m[i],
                                               state.z + cs*longitudinal - sn*lateral),
                              contactNormal=vec(*state.wheel_contact_normal[i]), side=wheel_side, look=wheel_look)
-        frame = dict(time=state.time_s, car=car, physics=physics, wheels=wheels)
+        frame = dict(time=state.time_s, car=car, physics=physics, wheels=wheels, weather=public_environment(state))
         try:
             output = self.advance(self.vm.table_from(frame, recursive=True), initializing)
             msg = output.message

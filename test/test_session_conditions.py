@@ -3,12 +3,69 @@ import math
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from driving_lab.session_conditions import Conditions, ac_config_file, matched_race, race_fingerprint, saved_camera, selected_skin
+from driving_lab.session_conditions import (Conditions, EnvironmentSettings, ac_config_file, matched_race,
+                                            race_fingerprint, saved_camera, selected_skin)
 from driving_lab.physics.vehicle import Vehicle
 
 
 class ConditionsTest(unittest.TestCase):
+    def test_ideal_and_custom_resolve_actual_environment(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            track = root / 'ExampleTrack'
+            (root/'track-atmosphere.json').write_text('{"exampletrack":{"air_pressure_pa":99550}}')
+            ideal = Conditions.for_session(root, None, track, environment=EnvironmentSettings())
+            custom = EnvironmentSettings(mode='custom', ambient_c=32, road_c=36, wind_speed_kmh=20,
+                                         wind_direction_deg=90)
+            hot = Conditions.for_session(root, None, track, environment=custom)
+            self.assertEqual((ideal.ambient_c, ideal.road_c, ideal.initial_tyre_c, ideal.wind_z_kmh), (26, 36, 26, 0))
+            self.assertEqual((hot.ambient_c, hot.road_c, hot.initial_tyre_c), (32, 36, 32))
+            self.assertAlmostEqual(hot.wind_x_kmh, 8.8)
+            self.assertAlmostEqual(hot.wind_z_kmh, 0)
+            self.assertAlmostEqual(ideal.air_density_kg_m3, 1.159297, places=6)
+            self.assertAlmostEqual(hot.air_density_kg_m3 / ideal.air_density_kg_m3, 299.15/305.15)
+            self.assertEqual(EnvironmentSettings.from_selection(custom.to_selection()), custom)
+            self.assertEqual(EnvironmentSettings.from_selection({'mode':'custom', 'ambient_c':float('nan')}),
+                             EnvironmentSettings())
+            for values in ({'wind_speed_kmh':-1}, {'ambient_c':True}, {'wind_direction_deg':361}):
+                with self.assertRaises(ValueError):
+                    EnvironmentSettings(mode='custom', **values)
+            self.assertEqual(EnvironmentSettings(mode='custom', ambient_c=18).road_temperature_c, 25)
+
+    def test_environment_keeps_race_assists_and_snapshot_has_priority(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            car, track = root/'car', root/'track'
+            (car/'data').mkdir(parents=True)
+            (car/'data/tyres.ini').write_text('[ADDITIONAL1]\nBLANKETS_TEMP=63')
+            (root/'assists.ini').write_text('[ASSISTS]\nTYRE_BLANKETS=1\nTYRE_WEAR=1.5')
+            (root/'race.ini').write_text('[RACE]\nMODEL=car\nTRACK=track\n[TEMPERATURE]\nAMBIENT=18\nROAD=25\n'
+                                        '[DYNAMIC_TRACK]\nSESSION_START=90\n'
+                                        '[WIND]\nSPEED_KMH_MIN=10\nSPEED_KMH_MAX=10\nDIRECTION_DEG=0')
+            inherited = Conditions.for_session(root, car, track, environment=EnvironmentSettings())
+            self.assertAlmostEqual(inherited.wind_z_kmh, -4.4)
+            ideal = Conditions.for_session(root, car, track, environment=EnvironmentSettings(mode='ideal'))
+            self.assertEqual((ideal.ambient_c, ideal.road_c, ideal.initial_tyre_c, ideal.wind_z_kmh, ideal.grip,
+                              ideal.tyre_wear_rate), (26, 36, 63, 0, .9, 1.5))
+            exact = root/'measured.json'
+            exact.write_text('{"ambient_c":30,"road_c":32,"wind_z_kmh":10}')
+            measured = Conditions.for_session(root, car, track, exact, environment=EnvironmentSettings(mode='ideal'))
+            self.assertEqual((measured.ambient_c, measured.road_c, measured.wind_z_kmh), (30, 32, 10))
+
+    def test_track_elevation_drives_pressure_at_the_selected_temperature(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            track = root/'hill'
+            (root/'track-atmosphere.json').write_text('{"hill":{"altitude_m":150}}')
+            for temp in (18, 26, 32):
+                settings = EnvironmentSettings(mode='custom', ambient_c=temp)
+                conditions = Conditions.for_session(root, None, track, environment=settings)
+                sea_level = Conditions.for_session(root, None, None, environment=settings)
+                expected = math.exp(-9.80665 * 150 / (287.05 * (273.15 + temp)))
+                self.assertAlmostEqual(conditions.air_density_kg_m3 / sea_level.air_density_kg_m3, expected)
+
     def test_matching_external_session_and_linked_assists(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -35,6 +92,21 @@ class ConditionsTest(unittest.TestCase):
             self.assertEqual(Conditions.for_session(library, car, track).initial_tyre_c, 0)
             (library/'race.ini').write_text('[RACE]\nMODEL=car\nTRACK=track\nCONFIG_TRACK=short')
             self.assertEqual(Conditions.for_session(library, car, track), Conditions())
+
+    def test_missing_sibling_of_linked_controls_falls_back_to_game_documents(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            library, linked, game = [root/name for name in ('library', 'declarative', 'game')]
+            for directory in (library, linked, game):
+                directory.mkdir()
+            (linked/'controls.ini').touch()
+            (library/'ac-controls.ini').symlink_to(linked/'controls.ini')
+            (game/'race.ini').touch()
+            with patch('driving_lab.session_conditions.library_root', return_value=library), \
+                    patch('driving_lab.session_conditions.ac_documents_config', return_value=game):
+                self.assertEqual(ac_config_file(library, 'race.ini'), game/'race.ini')
+                (linked/'race.ini').touch()
+                self.assertEqual(ac_config_file(library, 'race.ini'), linked/'race.ini')
 
     def test_captured_light_and_density_are_scoped_to_matching_weather(self):
         with TemporaryDirectory() as tmp:

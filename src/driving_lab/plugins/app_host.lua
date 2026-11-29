@@ -24,6 +24,7 @@ function ac.getFolder(id)
 end
 function ac.getCar(index) if index==0 then return car end end
 function ac.getSim() return sim end
+function ac.getWindVelocity() return sim.windVelocity end
 function ac.getCarID(index) if index==0 then return carID end end
 function ac.getCarName(index) if index==0 then return carName end end
 function ac.readDataFile(name)
@@ -167,8 +168,9 @@ local function frame(dt, fields)
   sim.dt=dt
   if fields then
     for k,v in pairs(fields) do
-      if k~='wheels' then car[k]=v end
+      if k~='wheels' and k~='weather' then car[k]=v end
     end
+    for k,v in pairs(fields.weather) do sim[k]=v end
     for i=0,3 do
       for k,v in pairs(fields.wheels[i]) do car.wheels[i][k]=v end
     end
