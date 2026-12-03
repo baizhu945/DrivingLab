@@ -27,6 +27,9 @@ in pkgs.stdenvNoCC.mkDerivation {
     runHook preInstall
     mkdir -p "$out/lib/driving-lab" "$out/bin" "$out/share/driving-lab" "$out/share/applications"
     cp -r src/driving_lab "$out/lib/driving-lab/"
+    backend="$out/lib/driving-lab/driving_lab/tracks"
+    cp "${runtime.DRIVING_LAB_ROAD}" "$backend/libdl_road.so"
+    echo 'SOURCE_SHA256 = "${builtins.hashFile "sha256" ./native/road_query.c}"' > "$backend/_road_build.py"
     cp -r examples "$out/share/driving-lab/"
     cp ${desktop}/share/applications/driving-lab.desktop "$out/share/applications/"
     for size in 16 24 32 48 64 128 256 512; do

@@ -13,6 +13,8 @@ def sample(curve, x):
     index = bisect_right(curve, (x, math.inf))
     a, b = curve[index-1], curve[index]
     t = (x-a[0]) / (b[0]-a[0])
+    if len(a) == len(b) == 2:
+        return (a[1] + t*(b[1]-a[1]),)
     return tuple(y + t*(z-y) for y,z in zip(a[1:],b[1:]))
 
 
@@ -288,7 +290,7 @@ class AxleTyre:
             fx, fy, derivative = contact_at(long)
             residual = long + factor*fx - free
             if abs(residual) <= 1.e-8*(1.+abs(free)):
-                break
+                return fx, fy, free_spin-mobility*arm*fx
             if residual > 0:
                 hi = long
             else:

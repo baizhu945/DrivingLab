@@ -194,7 +194,7 @@ class DriverRig:
         return (names, np.asarray(inverse, dtype=np.float32), np.concatenate(joints)[order], starts,
                 np.concatenate(positions)[order] * w, np.concatenate(normals)[order] * w, w)
 
-    def pose(self, steering_deg):
+    def palette(self, steering_deg):
         # The first frame steers right. In the simulation left steering is positive.
         progress = np.clip(.5 + steering_deg / (2 * self.lock), 0., 1.)
         world = {None: self.base}
@@ -209,11 +209,32 @@ class DriverRig:
             world[name] = local @ world[parent]
         if self.skin is None:
             self.skin = self._pack_skin()
-        names, inverse_bind, joints, starts, positions, normals, weights = self.skin
+        names, inverse_bind = self.skin[:2]
         bones = np.array([world.get(name, self.base) for name in names], dtype=np.float32)
         transforms = inverse_bind @ bones
         linear = transforms[:, :3, :3]
         normal_matrices = np.linalg.pinv(linear).transpose(0, 2, 1)
+        return transforms, normal_matrices
+
+    def vertex_stream(self):
+        """Bind-pose vertices and their four joint/weight slots for the GPU."""
+        if self.skin is None:
+            self.skin = self._pack_skin()
+        _, _, joints, starts, _, _, weights = self.skin
+        counts = np.diff(np.append(starts, len(joints)))
+        rows = np.repeat(np.arange(len(starts)), counts)
+        slots = np.arange(len(joints)) - starts[rows]
+        vertices = np.zeros((len(starts), 14), dtype=np.float32)
+        vertices[:, :3] = np.concatenate([b.positions for b in self.bindings])
+        vertices[:, 3:6] = np.concatenate([b.normals for b in self.bindings])
+        vertices[rows, 6 + slots] = joints
+        vertices[rows, 10 + slots] = weights[:, 0]
+        return vertices
+
+    def pose(self, steering_deg):
+        transforms, normal_matrices = self.palette(steering_deg)
+        _, _, joints, starts, positions, normals, weights = self.skin
+        linear = transforms[:, :3, :3]
         xyz = np.einsum("ni,nij->nj", positions, linear[joints]) + weights * transforms[joints, 3, :3]
         n = np.einsum("ni,nij->nj", normals, normal_matrices[joints])
         return np.add.reduceat(xyz, starts, axis=0), np.add.reduceat(n, starts, axis=0)

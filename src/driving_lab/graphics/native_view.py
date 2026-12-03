@@ -18,6 +18,7 @@ from driving_lab.physics.ac_parameters import graphics_mount, road_rotation
 from driving_lab.tracks.lap_timing import lap_text
 from driving_lab.content.kn5 import SurfaceMaterial
 from driving_lab.graphics.driver_rig import DriverRig
+from driving_lab.graphics.driver_skin import DriverSkin
 from driving_lab.graphics.instrument_panel import Instruments
 from driving_lab.graphics.scene_lighting import Daylight, sunlight
 from driving_lab.graphics.scene_target import SceneTarget
@@ -69,6 +70,7 @@ class GL:
             "AlphaFunc": (u, f),
             "GetIntegerv": (u, p),
             "DrawElements": (u, i, u, p),
+            "DrawArrays": (u, i, i),
             "MultiDrawElements": (u, p, u, p, i),
             "Begin": (u,),
             "End": (),
@@ -92,6 +94,9 @@ class GL:
             if not addr:
                 raise RuntimeError("OpenGL 2.1 function unavailable: " + name)
             setattr(self, name, C.CFUNCTYPE(None, *args)(addr))
+        get_string = C.CFUNCTYPE(C.c_char_p, u)(sdl.GL_GetProcAddress(b"glGetString"))
+        self.renderer = (get_string(0x1F01) or b"unknown").decode(errors="replace")
+        self.version = (get_string(0x1F02) or b"unknown").decode(errors="replace")
 
 
 class Textures:
@@ -401,6 +406,12 @@ def ribbon(track):
     return [(vertices, faces, (89, 94, 95))]
 
 
+@lru_cache(maxsize=2)
+def nix_font_path(name):
+    matches = sorted(glob.glob("/nix/store/*dejavu-fonts*/share/fonts/truetype/" + name))
+    return matches[0] if matches else None
+
+
 @lru_cache(maxsize=24)
 def font(size, bold=False):
     if sys.platform == "win32":
@@ -414,11 +425,9 @@ def font(size, bold=False):
     try:
         return ImageFont.truetype(name, size)
     except OSError:
-        candidates = sorted(
-            glob.glob("/nix/store/*dejavu-fonts*/share/fonts/truetype/" + name)
-        )
-        if candidates:
-            return ImageFont.truetype(candidates[0], size)
+        path = nix_font_path(name) if sys.platform != "win32" else None
+        if path:
+            return ImageFont.truetype(path, size)
         return ImageFont.load_default(size=size)
 
 
@@ -540,6 +549,7 @@ class View:
         )
         self.driver_rig, driver_mesh = DriverRig.load(sim.root, sim.car_dir, sim.skin_dir)
         self.driver = Geometry(g, driver_mesh, self.textures) if driver_mesh else None
+        self.driver_skin = DriverSkin.create(sdl, g, self.daylight, self.driver_rig, self.driver)
         self.driver_angle = 0.
         self.instruments = Instruments(sim, self.textures)
         self.panel_textures = []
@@ -548,6 +558,15 @@ class View:
         g.Enable(0x0B71)
         g.DepthFunc(0x0203)
         self.center = np.asarray(sim.track.center, dtype=float)
+        # A map frame reuses the entire AI line at a single ground height.
+        self.map_line = C.c_uint()
+        if len(self.center):
+            line = np.zeros((len(self.center), 3), dtype=np.float32)
+            line[:, ::2] = self.center
+            g.GenBuffers(1, C.byref(self.map_line))
+            g.BindBuffer(0x8892, self.map_line.value)
+            g.BufferData(0x8892, line.nbytes, line.ctypes.data, 0x88E4)
+            g.BindBuffer(0x8892, 0)
         self.map_image = Image.new("RGBA", (186, 132), (16, 24, 29, 218))
         self.extent = None
         if len(self.center):
@@ -696,18 +715,26 @@ class View:
             g.End()
         if self.driver is not None and st.steering_angle_deg != self.driver_angle:
             self.driver_angle = st.steering_angle_deg
-            positions, normals = self.driver_rig.pose(self.driver_angle)
-            for buffer, data in ((self.driver.ids[0], positions), (self.driver.ids[4], normals)):
-                g.BindBuffer(0x8892, buffer)
-                g.BufferData(0x8892, data.nbytes, data.ctypes.data, 0x88E8)
-            g.BindBuffer(0x8892, 0)
+            if self.driver_skin is not None:
+                self.driver_skin.pose(self.driver_angle)
+            else:
+                positions, normals = self.driver_rig.pose(self.driver_angle)
+                for buffer, data in ((self.driver.ids[0], positions), (self.driver.ids[4], normals)):
+                    g.BindBuffer(0x8892, buffer)
+                    g.BufferData(0x8892, data.nbytes, data.ctypes.data, 0x88E8)
+                g.BindBuffer(0x8892, 0)
         use_shadows = camera != "map" and self.real_track and bool(self.daylight.resolution)
         light = np.eye(4)
         if use_shadows:
+            g.MatrixMode(0x1701)
+            g.PushMatrix()
             light = self.daylight.shadows(self.track, self.car, self.driver, st, body, ground, self.sun)
             self.scene_target.bind()
             g.Viewport(0, 0, render_w, render_h)
-            self.projection(w, h, camera, st)
+            g.MatrixMode(0x1701)
+            g.PopMatrix()
+            g.MatrixMode(0x1700)
+            g.LoadMatrixf(np.ascontiguousarray(self.view_matrix.T).ctypes.data)
         self.daylight.begin(self.view_matrix, light, self.sun, use_shadows)
         self.track.draw(view, lighting=self.daylight)
         if camera != "nose" and (camera != "cockpit" or self.has_body):
@@ -727,10 +754,16 @@ class View:
             g.Disable(0x0B71)
             g.LineWidth(2.0)
             g.Color4ub(176, 223, 215, 255)
-            g.Begin(2)  # GL_LINE_LOOP along the source AI centreline.
-            for x, z in self.center:
-                g.Vertex3f(x, ground, z)
-            g.End()
+            if self.map_line.value:
+                g.PushMatrix()
+                g.Translatef(0, ground, 0)
+                g.BindBuffer(0x8892, self.map_line.value)
+                g.EnableClientState(0x8074)
+                g.VertexPointer(3, 0x1406, 0, None)
+                g.DrawArrays(2, 0, len(self.center))  # GL_LINE_LOOP
+                g.DisableClientState(0x8074)
+                g.BindBuffer(0x8892, 0)
+                g.PopMatrix()
             g.PushMatrix()
             g.Translatef(st.x, ground, st.z)
             g.Rotatef(math.degrees(st.heading), 0, 1, 0)
@@ -890,7 +923,10 @@ class View:
                     f'{keys["extra_a"]}  Extra A    {keys["extra_c"]}  Extra C    {keys["extra_d"]}  Extra D',
                     f'{keys["camera"]}  Camera    {keys["pause"]}  Pause    {keys["reset"]}  Reset',
                     f'{keys["apps"]}  Apps    F2  Calibrate axes    Esc  {"Pause" if self.ac_pause_menu else "Quit"}',
+                    f'OpenGL  {g.renderer}',
                 ]
+                if self.driver is not None:
+                    lines.append("Driver animation  " + ("GPU" if self.driver_skin else "CPU"))
             else:
                 lines = (["暂停", "Esc 继续驾驶    Enter 结束会话"] if paused and self.ac_pause_menu
                          else ["Paused" if paused else "Script playback"])
@@ -929,6 +965,10 @@ class View:
         Image.fromarray(np.flipud(image)).save(p)
 
     def close(self):
+        if self.map_line.value:
+            self.gl.DeleteBuffers(1, C.byref(self.map_line))
+        if self.driver_skin is not None:
+            self.driver_skin.close()
         if self.driver is not None:
             self.driver.close()
         self.scene_target.close()

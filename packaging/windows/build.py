@@ -1,6 +1,7 @@
 """Build the offline Windows x64 setup on a Linux host with MinGW-w64 and NSIS."""
 
 import argparse
+import hashlib
 import math
 from pathlib import Path, PurePosixPath
 import re
@@ -139,6 +140,16 @@ def main():
             parser.error("Expected the pinned x64 CPython DLL in the Windows runtime")
         launcher = build_launcher(build, icon, version, python_dlls[0].name)
         files = package_files(runtime, launcher)
+        kernel = ROOT / "native/road_query.c"
+        road = build / "road_query.dll"
+        subprocess.run(["x86_64-w64-mingw32-gcc", "-std=c99", "-O2", "-ffp-contract=off",
+                        "-shared", "-s", "-Wl,--no-insert-timestamp", str(kernel), "-o", str(road)], check=True)
+        # Downstream replay tools fingerprint the installed Python and Lua sources.
+        identity = build / "_road_build.py"
+        identity.write_text(f'SOURCE_SHA256 = "{hashlib.sha256(kernel.read_bytes()).hexdigest()}"\n', encoding="ascii")
+        tracks = PurePosixPath("app/driving_lab/tracks")
+        files[tracks / road.name] = road
+        files[tracks / identity.name] = identity
         copy, remove = write_manifests(build, files)
         size_kib = math.ceil(sum(p.stat().st_size for p in files.values()) / 1024)
         staged_exe = build / f"DrivingLab-{version}-windows-x64-setup.exe"

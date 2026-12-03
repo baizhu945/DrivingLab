@@ -82,6 +82,7 @@ class Readout:
 class Instruments:
     def __init__(self, sim, textures):
         self.items = []
+        self.glyph_cache = {}
         if sim.car_dir is None:
             return
         cfg = read_ini(sim.car_dir / "data/digital_instruments.ini")
@@ -124,36 +125,48 @@ class Instruments:
             self.items.append((readout, matrix, sim.car_node_parts.get(parent), pos, color, size,
                                fields.get("ALIGN", "LEFT").upper(), fonts[font]))
 
+    @staticmethod
+    def glyphs(text, font, position, size, align):
+        _, u, aspect = font
+        indices = [ord(c)-32 for c in text if 32 <= ord(c) < 32+len(u)-1]
+        x, y, z = position
+        widths = [size * aspect * (u[i+1] - u[i]) for i in indices]
+        if align in ("RIGHT", "CENTER"):
+            x += sum(widths) * (1 if align == "RIGHT" else .5)
+        vertices = []
+        for i, advance in zip(indices, widths):
+            vertices.extend(((x, y, z-.0005, u[i], 1.), (x-advance, y, z-.0005, u[i+1], 1.),
+                             (x-advance, y+size, z-.0005, u[i+1], 0.), (x, y+size, z-.0005, u[i], 0.)))
+            x -= advance
+        return np.asarray(vertices, dtype=np.float32).reshape(-1, 5)
+
     def draw(self, g, state, cmd, script, pose_part):
         g.Enable(0x0DE1)
         g.Enable(0x0BE2)
         g.BlendFunc(0x0302, 0x0303)
         g.DepthMask(False)
-        for readout, matrix, part, position, color, size, align, font in self.items:
-            texture, u, aspect = font
+        g.EnableClientState(0x8074)  # vertex and texture-coordinate arrays
+        g.EnableClientState(0x8078)
+        for index, (readout, matrix, part, position, color, size, align, font) in enumerate(self.items):
             text = readout.text(state, cmd, script)
-            indices = [ord(c)-32 for c in text if 32 <= ord(c) < 32+len(u)-1]
-            if not indices:
+            previous, vertices = self.glyph_cache.get(index, (None, None))
+            if text != previous:
+                vertices = self.glyphs(text, font, position, size, align)
+                self.glyph_cache[index] = text, vertices
+            if not len(vertices):
                 continue
-            width = size * aspect * (u[np.add(indices, 1)] - u[indices])
-            x, y, z = position
-            if align in ("RIGHT", "CENTER"):
-                x += width.sum() * (1 if align == "RIGHT" else .5)
             g.PushMatrix()
             if part is not None:
                 pose_part(g, part, state)
             g.MultMatrixf(matrix.ctypes.data)
             g.Color4ub(*color, 255)
-            g.BindTexture(0x0DE1, texture)
-            g.Begin(7)
-            for i, advance in zip(indices, width):
-                for px, py, tu, tv in ((x, y, u[i], 1.), (x-advance, y, u[i+1], 1.),
-                                      (x-advance, y+size, u[i+1], 0.), (x, y+size, u[i], 0.)):
-                    g.TexCoord2f(tu, tv)
-                    g.Vertex3f(px, py, z-.0005)
-                x -= advance
-            g.End()
+            g.BindTexture(0x0DE1, font[0])
+            g.VertexPointer(3, 0x1406, vertices.strides[0], vertices.ctypes.data)
+            g.TexCoordPointer(2, 0x1406, vertices.strides[0], vertices.ctypes.data + 3*vertices.itemsize)
+            g.DrawArrays(7, 0, len(vertices))
             g.PopMatrix()
+        g.DisableClientState(0x8078)
+        g.DisableClientState(0x8074)
         g.DepthMask(True)
         g.Disable(0x0BE2)
         g.Disable(0x0DE1)

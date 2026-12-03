@@ -4,6 +4,7 @@ import math
 from typing import NamedTuple
 
 import numpy as np
+from driving_lab.tracks.road_query import RoadPlanes, road_hit
 
 
 class SurfaceContact(NamedTuple):
@@ -48,7 +49,8 @@ class RoadSurface:
         normal = np.cross(ab, ac)
         # Ignore degenerate faces and near-vertical barriers.
         valid = abs(normal[:,1]) > np.maximum(1e-10, .2*np.linalg.norm(normal,axis=1))
-        tri, ab, ac, normal = tri[valid], ab[valid], ac[valid], normal[valid]
+        tri = np.ascontiguousarray(tri[valid])
+        ab, ac, normal = ab[valid], ac[valid], normal[valid]
         self.material = np.concatenate(materials)[valid]
         self.grip = grip_table[self.material]
         self.triangles = tri  # origin already retains this array as a view
@@ -57,7 +59,8 @@ class RoadSurface:
         denom = -normal[:,1]
         self.bary_u = np.column_stack((ac[:,2], -ac[:,0])) / denom[:,None]
         self.bary_v = np.column_stack((-ab[:,2], ab[:,0])) / denom[:,None]
-        self.slopes = -normal[:,(0,2)] / normal[:,1,None]
+        self.slopes = np.ascontiguousarray(-normal[:,(0,2)] / normal[:,1,None])
+        self._planes = RoadPlanes(*(a.ctypes.data for a in (tri, self.bary_u, self.bary_v, self.slopes)))
         buckets, wide = defaultdict(list), []
         low = np.floor(self.low[:,(0,2)] / self.cell_size).astype(int)
         high = np.floor(self.high[:,(0,2)] / self.cell_size).astype(int)
@@ -108,18 +111,14 @@ class RoadSurface:
                 result[rows] = np.where(inside & layer, heights, -np.inf).max(axis=1)
         return result
 
-    def sample_details(self, x, z, reference_y):
-        """Highest intersecting surface on the local deck, in world coordinates."""
-        ids = self.cells.get((math.floor(x/self.cell_size), math.floor(z/self.cell_size)), self.wide)
-        if not len(ids):
-            return None
+    def _array_hit(self, ids, x, z, reference_y):
         dx = x-self.origin[ids,0]
         dz = z-self.origin[ids,2]
         u = self.bary_u[ids,0]*dx + self.bary_u[ids,1]*dz
         v = self.bary_v[ids,0]*dx + self.bary_v[ids,1]*dz
         inside = (u >= -1e-7) & (v >= -1e-7) & (u+v <= 1.0000001)
         if not inside.any():
-            return None
+            return -1
         hits = ids[inside]
         slopes = self.slopes[hits]
         y = self.origin[hits,1] + slopes[:,0]*dx[inside] + slopes[:,1]*dz[inside]
@@ -127,15 +126,26 @@ class RoadSurface:
         # can sit on top of pavement within the same layer; use its highest hit.
         closest = y[np.argmin(abs(y-reference_y))]
         layer = np.flatnonzero(abs(y-closest) < .3)
-        local = layer[np.argmax(y[layer])]
-        hit = hits[local]
+        return hits[layer[np.argmax(y[layer])]]
+
+    def sample_details(self, x, z, reference_y):
+        """Highest intersecting surface on the local deck, in world coordinates."""
+        ids = self.cells.get((math.floor(x/self.cell_size), math.floor(z/self.cell_size)), self.wide)
+        if not len(ids):
+            return None
+        hit = (road_hit(self._planes, ids.ctypes.data, len(ids), x, z, reference_y)
+               if road_hit is not None else self._array_hit(ids, x, z, reference_y))
+        if hit < 0:
+            return None
+        ox, oy, oz = self.origin[hit]
+        sx, sz = self.slopes[hit]
         material = self.material[hit]
-        geometry = float(y[local])
+        geometry = float(oy + sx*(x-ox) + sz*(z-oz))
         profile = self.profiles[material]
         height = geometry + profile.elevation(x,z) if profile is not None else geometry
         # The procedural displacement affects the contact elevation; AC retains
         # the physical triangle's material and normal at the reported point.
-        return SurfaceContact(height, float(self.grip[hit]), *map(float, slopes[local]),
+        return SurfaceContact(height, float(self.grip[hit]), float(sx), float(sz),
                               self.sounds[material], self.keys[material], self.sections[material], geometry)
 
     def sample(self, x, z, reference_y, with_sound=False):

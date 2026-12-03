@@ -14,11 +14,12 @@ from pathlib import Path
 
 
 def load_library(env, names, nix_pattern):
-    candidates = [os.environ.get(env)]
-    candidates.extend(ctypes.util.find_library(n) for n in names)
-    candidates.extend(names)
-    candidates.extend(sorted(glob.glob(nix_pattern), reverse=True))
-    for name in filter(None, candidates):
+    def candidates():
+        yield os.environ.get(env)
+        yield from (ctypes.util.find_library(n) for n in names)
+        yield from names
+        yield from sorted(glob.glob(nix_pattern), reverse=True)
+    for name in filter(None, candidates()):
         try:
             return C.CDLL(name)
         except OSError:

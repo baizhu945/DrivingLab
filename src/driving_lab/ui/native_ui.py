@@ -89,6 +89,25 @@ class FrameSteps:
                 break
 
 
+def driving_context(sdl, title, width, height, mode):
+    """Keep a compatibility context for the fixed-function mesh and HUD paths."""
+    sdl.GL_SetAttribute(5, 1)  # double buffer
+    sdl.GL_SetAttribute(6, 24)  # depth bits
+    for major, minor in ((3, 0), (2, 1)):
+        sdl.GL_SetAttribute(17, major)
+        sdl.GL_SetAttribute(18, minor)
+        window = sdl.CreateWindow(title, 0x2FFF0000, 0x2FFF0000, width, height, SDL_WINDOW_OPENGL | mode)
+        if window:
+            context = sdl.GL_CreateContext(window)
+            if context:
+                return window, context
+            error = sdl.error()
+            sdl.DestroyWindow(window)
+        else:
+            error = sdl.error()
+    raise RuntimeError("OpenGL driving window: " + error)
+
+
 def run_ui(sim, args):
     from driving_lab.graphics.native_view import View
     from driving_lab.audio.driving_audio import DrivingAudio
@@ -111,23 +130,10 @@ def run_ui(sim, args):
     s = SDL(True)
     window = context = devices = view = audio = None
     try:
-        for attr, value in ((5, 1), (6, 24), (17, 2), (18, 1)):
-            s.GL_SetAttribute(attr, value)
         mode = SDL_WINDOW_RESIZABLE if args.windowed or args.size is not None else SDL_WINDOW_FULLSCREEN_DESKTOP
-        window = s.CreateWindow(
-            getattr(args, "window_title", "Driving Lab").encode("utf-8"),
-            0x2FFF0000,
-            0x2FFF0000,
-            width,
-            height,
-            SDL_WINDOW_OPENGL | mode,
-        )
-        if not window:
-            raise RuntimeError("SDL window: " + s.error())
+        title = getattr(args, "window_title", "Driving Lab").encode("utf-8")
+        window, context = driving_context(s, title, width, height, mode)
         set_window_icon(s, window)
-        context = s.GL_CreateContext(window)
-        if not context:
-            raise RuntimeError("OpenGL context: " + s.error())
         s.GL_SetSwapInterval(0)
         devices = Devices(s)
         inputs = Inputs(devices, args)

@@ -73,6 +73,8 @@ apps/
 
 驾驶页可以独立选择 **3D 渲染比例**（100%、75%、50%）和 **动态阴影**（高、低、关闭）。例如在 2560×1440 屏幕上选 75% 时，三维场景按 1920×1080 绘制，界面、读数和操作面板仍使用屏幕原有分辨率。可以先试 75% 和低阴影，再按帧率与清晰度调整。命令行对应 `--render-scale 75 --shadows low`。这些设置会随启动器中的选择保存。
 
+驾驶中打开「Controls」（默认 **H**）可以查看当前 OpenGL 渲染器。车型含车手模型时，同一面板也显示车手动画使用 GPU 还是 CPU。支持 OpenGL 3 的驱动可以在显存中更新车手顶点，OpenGL 2.1 驱动沿用 CPU 动画。两个路径使用同一套方向盘输入和物理步长。Windows 和 Nix 发行包都带有用于路面接触查询的 C 库。
+
 在启动器的 **环境** 页选择本次驾驶的条件。开始驾驶后，设置也会用于重新开始，并随上次选择保存。
 
 - **理想** 使用 26 °C 气温、36 °C 路温和 0 km/h 风速。
@@ -200,5 +202,5 @@ nix-shell --run '"$DRIVING_LAB_PYTHON" -m unittest discover -s test'
 用 Nix 构建 Windows x64 安装包：
 
 ```sh
-nix-shell packaging/windows/shell.nix --run 'python3 packaging/windows/build.py --output DrivingLab-0.3.2-windows-x64-setup.exe'
+nix-shell packaging/windows/shell.nix --run 'python3 packaging/windows/build.py'
 ```

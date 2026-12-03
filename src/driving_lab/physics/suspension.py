@@ -164,6 +164,7 @@ class SuspensionDynamics:
         for axle,a in enumerate(self.axles):
             block = np.s_[2*axle:2*axle+2,2*axle:2*axle+2]
             self.corner_stiffness[block] += a.roll_link_n_m*np.array(((1,-1),(-1,1)))+a.heave_link_n_m
+        self.base_stiffness = self.B.T @ self.corner_stiffness @ self.B
         self.static_travel = tuple(a.static_travel(f-m*9.80665)
                                    for a,f,m in zip(self.corners,self.nominal,self.m))
         self.static_stops = tuple(a.stop_force(q,0.)[0] for a,q in zip(self.corners,self.static_travel))
@@ -175,7 +176,7 @@ class SuspensionDynamics:
         r = np.asarray(heights) - self.datum
         # Static equilibrium even on banked ground or when spawning with one
         # wheel on a kerb. The small linear solve runs once per reset.
-        stiffness = self.B.T @ self.corner_stiffness @ self.B
+        stiffness = self.base_stiffness.copy()
         stiffness[3:,3:] += np.diag(self.kt)
         # The nominal hub positions correspond to the reference (cold) tyre stiffness.
         tyre_preload = self.nominal*(self.kt/self.reference_kt-1.)
@@ -234,7 +235,7 @@ class SuspensionDynamics:
         travel = self.B @ q
         relative_speed = self.B @ v
         springs = self.corner_stiffness @ travel
-        stiffness = self.corner_stiffness.copy()
+        stiffness = None
         damping = np.empty(4)
         for i,a in enumerate(self.corners):
             speed = relative_speed[i]
@@ -244,7 +245,10 @@ class SuspensionDynamics:
             springs[i] += force
             stop,rate = a.stop_force(travel[i]+self.static_travel[i], speed)
             springs[i] += stop - self.static_stops[i]
-            stiffness[i,i] += rate
+            if rate:
+                if stiffness is None:
+                    stiffness = self.corner_stiffness.copy()
+                stiffness[i,i] += rate
 
         compression = self.nominal/self.reference_kt + road-q[3:]
         trial = self.kt*compression + self.tyre_damping*(road_speed-v[3:])
@@ -252,7 +256,7 @@ class SuspensionDynamics:
         # Solve the seven coordinates together. Explicit torques from a very stiff
         # torsion bar excite artificial wheel-hop when it alternately lifts each wheel.
         # Backward Euler uses the end-of-step deformations and velocities.
-        K = self.B.T @ stiffness @ self.B
+        K = self.base_stiffness if stiffness is None else self.B.T @ stiffness @ self.B
         D = (self.B.T*damping) @ self.B
         external = -self.B.T @ springs
         external[:3] -= self.arm.T @ (targets-self.nominal)

@@ -336,6 +336,16 @@ class RenderBatchTests(unittest.TestCase):
 
 
 class FrameStepTests(unittest.TestCase):
+    def test_older_context_retries_without_leaking_the_first_window(self):
+        from driving_lab.ui.native_ui import driving_context
+        sdl = Mock()
+        sdl.CreateWindow.side_effect = [10, 11]
+        sdl.GL_CreateContext.side_effect = [None, 12]
+        self.assertEqual(driving_context(sdl, b"Driving Lab", 640, 480, 0), (11, 12))
+        sdl.DestroyWindow.assert_called_once_with(10)
+        self.assertEqual([c.args for c in sdl.GL_SetAttribute.call_args_list][-4:],
+                         [(17, 3), (18, 0), (17, 2), (18, 1)])
+
     def test_healthy_fifty_ms_frame_consumes_six_fixed_ticks(self):
         from unittest.mock import patch
         from driving_lab.ui.native_ui import FrameSteps

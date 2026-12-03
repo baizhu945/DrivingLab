@@ -201,7 +201,7 @@ class Daylight:
         if not status.value:
             buf = C.create_string_buffer(2048)
             get_log(handle, len(buf), None, buf)
-            raise RuntimeError("OpenGL daylight shader: " + buf.value.decode(errors="replace"))
+            raise RuntimeError("OpenGL shader: " + buf.value.decode(errors="replace"))
 
     def shadows(self, track, car, driver, state, body, ground, sun):
         if not self.resolution:

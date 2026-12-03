@@ -16,6 +16,22 @@ def slab(name, left, right, base, sx=0., sz=0., reach=10.):
 
 
 class RoadSurfaceTest(unittest.TestCase):
+    def test_sampler_agrees_on_tied_faces_layer_thresholds_and_outside_edges(self):
+        from unittest.mock import patch
+        surface = RoadSurface([
+            slab("1ROAD", -6, 6, 0., .02, -.03), slab("2TIE", -6, 6, 0., .02, -.03),
+            slab("1KERB", 0, 3, .25, .02, -.03), slab("1DECK", -3, 3, .55, .02, -.03),
+        ], {"ROAD": 1., "TIE": .5, "KERB": .9, "DECK": .8})
+        queries = [(x, z, ref) for x in (-6., -1., 0., 3., 6., 6.01) for z in (-10., 0., 9.5)
+                   for ref in (-1., .125, .26, .55, 6.)]
+        sampled = [surface.sample_details(*q) for q in queries]
+        with patch("driving_lab.tracks.road_surface.road_hit", None):
+            self.assertEqual(sampled, [surface.sample_details(*q) for q in queries])
+        self.assertEqual(surface.sample_details(-4., 0., 0.).key, "ROAD")
+        self.assertEqual(surface.sample_details(1., 0., 0.).key, "KERB")
+        self.assertEqual(surface.sample_details(1., 0., .55).key, "DECK")
+        self.assertIsNone(surface.sample_details(6.01, 0., 0.))
+
     def test_named_surfaces_bank_and_overpass(self):
         road = RoadSurface([slab('1ROAD_a',-5,5,0,.1,.05),slab('1ROAD_b',-5,5,6),
                             slab('1ROADKERB_a',0,2,.07,.1,.05)],

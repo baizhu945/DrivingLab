@@ -5,6 +5,7 @@ Transforms are serialized as DirectX row-vector matrices. Read user assets in pl
 import io
 import re
 import struct
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -53,6 +54,18 @@ def diffuse(raw):
         return tuple(int(v) for v in rgb.mean(axis=(0, 1))), image
     except (OSError, ValueError, NotImplementedError):
         return None, None
+
+
+def diffuse_textures(names, textures, overrides):
+    """Decode distinct material images concurrently, retaining authored material order."""
+    def decode(name):
+        raw = overrides[name].read_bytes() if name in overrides else textures.get(name)
+        return diffuse(raw)
+
+    if len(names) < 2:
+        return {name: decode(name) for name in names}
+    with ThreadPoolExecutor(max_workers=min(4, len(names))) as pool:
+        return dict(zip(names, pool.map(decode, names)))
 
 
 def cockpit_glazing(shader, names, blended):
@@ -113,7 +126,7 @@ def load_kn5(
 ):
     """Read ordinary static KN5 meshes and node transforms; optional diffuse UV/skin."""
     r = Reader(Path(filename))
-    mats, textures, images, meshes, nodes = [], {}, {}, [], {}
+    mats, textures, meshes, nodes = [], {}, [], {}
     layers = texture_dir if isinstance(texture_dir, (tuple, list)) else (texture_dir,)
     overrides = {p.name.casefold(): p for directory in layers if directory and Path(directory).is_dir()
                  for p in Path(directory).iterdir() if p.is_file()}
@@ -152,19 +165,10 @@ def load_kn5(
                 r.read(4)
                 slots[slot] = r.string().lower()
             tex = slots.get("txdiffuse") or slots.get("txdetail")
-            if geometry and tex and tex not in images:
-                data = (
-                    overrides[tex].read_bytes()
-                    if tex in overrides
-                    else textures.get(tex)
-                )
-                images[tex] = diffuse(data)
-            color, image = images.get(tex, (None, None))
             mats.append(
                 (
                     name,
-                    color,
-                    image,
+                    tex,
                     bool(alpha) or "alphatest" in shader.lower(),
                     SurfaceMaterial(
                         coefficients.get("ksAmbient", .4), coefficients.get("ksDiffuse", .6),
@@ -174,6 +178,8 @@ def load_kn5(
                     shader, blend_mode,
                 )
             )
+        names = dict.fromkeys(m[1] for m in mats if m[1]) if geometry else {}
+        images = diffuse_textures(names, textures, overrides)
         textures.clear()
 
         def visit(parent, enabled, depth, part=None, movable=False, dummy=None, hide_inside=False):
@@ -240,7 +246,8 @@ def load_kn5(
                 if render and n and indices.size:
                     if mat_id >= len(mats):
                         raise ValueError(f"Invalid mesh material: {name}")
-                    matname, color, image, alpha, lighting, shader, blend_mode = mats[mat_id]
+                    matname, texture, alpha, lighting, shader, blend_mode = mats[mat_id]
+                    color, image = images.get(texture, (None, None))
                     label = (matname + " " + name).lower()
                     if not color:
                         color = (176, 176, 174)
