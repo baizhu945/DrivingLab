@@ -142,8 +142,11 @@ def main():
         files = package_files(runtime, launcher)
         kernel = ROOT / "native/road_query.c"
         road = build / "road_query.dll"
-        subprocess.run(["x86_64-w64-mingw32-gcc", "-std=c99", "-O2", "-ffp-contract=off",
-                        "-shared", "-s", "-Wl,--no-insert-timestamp", str(kernel), "-o", str(road)], check=True)
+        draw = build / "dl_draw.dll"
+        for source, target in ((kernel, road), (ROOT / "native/track_draw.c", draw)):
+            subprocess.run(["x86_64-w64-mingw32-gcc", "-std=c99", "-O2", "-ffp-contract=off",
+                            "-shared", "-s", "-Wl,--no-insert-timestamp", str(source), "-o", str(target)], check=True)
+        files[PurePosixPath("app/driving_lab/graphics") / draw.name] = draw
         # Downstream replay tools fingerprint the installed Python and Lua sources.
         identity = build / "_road_build.py"
         identity.write_text(f'SOURCE_SHA256 = "{hashlib.sha256(kernel.read_bytes()).hexdigest()}"\n', encoding="ascii")

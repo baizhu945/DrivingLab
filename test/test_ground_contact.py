@@ -99,6 +99,27 @@ class GroundContactTests(unittest.TestCase):
         self.assertTrue({(-.05,.75),(.05,.75),(-.05,1.05),(.05,1.05)} <= xz)
         np.testing.assert_allclose([h[0] for h in hits],.08)
 
+    def test_native_clearance_matches_clipping_on_slopes_and_edges(self):
+        from driving_lab.physics.ground_contact import above_road
+        if above_road is None:
+            self.skipTest("native road sampler unavailable")
+        name, vertices, faces = patch_mesh('1ROAD', -3., 3., -2., 2., 0.)
+        vertices[:, 1] = .12*vertices[:, 0] + .08*vertices[:, 2]
+        terrain = RoadSurface([(name, vertices, faces[:, ::-1])], {'ROAD': 1.})
+        cases = []
+        for height in (.4, .5, .5952, .7):
+            for x in (-2.99, 0., .25, 3.5):
+                position = np.array([x, height, 0.])
+                with patch('driving_lab.physics.ground_contact.above_road', None):
+                    expected = self.body.contacts(terrain, position, self.rotation, 0.)
+                actual = self.body.contacts(terrain, position, self.rotation, 0.)
+                cases.append(bool(actual))
+                self.assertEqual(len(expected), len(actual))
+                for left, right in zip(expected, actual):
+                    for a, b in zip(left, right):
+                        np.testing.assert_array_equal(a, b)
+        self.assertEqual(set(cases), {True, False})
+
     def test_session_detects_kerb_under_wing_with_four_road_tyres(self):
         with TemporaryDirectory() as tmp:
             root=Path(tmp)

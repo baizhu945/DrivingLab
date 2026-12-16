@@ -297,6 +297,23 @@ class ViewOrientationTests(unittest.TestCase):
 
 
 class RenderBatchTests(unittest.TestCase):
+    def test_cockpit_cull_keeps_triangles_straddling_the_frustum(self):
+        from driving_lab.graphics.native_view import cockpit_faces, cockpit_outcodes
+        vertices = np.array([[0., 0., -1.], [0., 0., 1.], [1., 2., 1.],
+                             [-1., 2., 1.], [0., -2., 1.], [0., 3., 1.]])
+        faces = np.array([[0, 1, 2], [2, 3, 4], [2, 3, 5]])
+        codes = cockpit_outcodes(vertices, (0., 0., 0.), 0., 60.)
+        np.testing.assert_array_equal(cockpit_faces(codes, faces), faces[:2])
+
+    def test_caster_indices_keep_small_isolated_parts_and_original_mesh(self):
+        from driving_lab.graphics.native_view import shadow_vertices, shadow_faces
+        vertices = np.array([[0., 0., 0.], [.001, 0., 0.], [0., 0., 1.], [0., 1., 0.]])
+        faces = np.array([[0, 1, 2], [1, 2, 3]], dtype=np.uint32)
+        remap = shadow_vertices(vertices)
+        np.testing.assert_array_equal(shadow_faces(remap, faces), [[0, 2, 3]])
+        np.testing.assert_array_equal(shadow_faces(remap, faces[:1]), [[0, 1, 2]])
+        np.testing.assert_array_equal(faces, [[0, 1, 2], [1, 2, 3]])
+
     def test_multidraw_culls_per_range_and_keeps_eight_byte_element_offsets(self):
         from driving_lab.graphics.native_view import TrackBatches
         props = SurfaceMaterial()

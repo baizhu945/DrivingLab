@@ -16,6 +16,7 @@ from PIL import Image, ImageDraw, ImageFont
 from driving_lab.ui.garage_setup import read_ini
 from driving_lab.physics.ac_parameters import graphics_mount, road_rotation
 from driving_lab.tracks.lap_timing import lap_text
+from driving_lab.graphics.track_draw import TrackDraw
 from driving_lab.content.kn5 import SurfaceMaterial
 from driving_lab.graphics.driver_rig import DriverRig
 from driving_lab.graphics.driver_skin import DriverSkin
@@ -153,6 +154,7 @@ class TrackBatches:
     """Cull the static index ranges together and submit each material in one GL call."""
 
     def __init__(self, groups):
+        self.native = None
         cells = [group[2] for group in groups]
         self.global_range = np.fromiter((cell is None for cell in cells), bool)
         centers = np.array([(0., 0.) if cell is None else
@@ -188,6 +190,9 @@ class TrackBatches:
         ids, counts, offsets = self.ids[visible], self.counts[visible], self.offsets[visible]
         if not len(ids):
             return
+        if self.native is not None:
+            self.native.draw(ids, counts, offsets, lighting is not None)
+            return
         boundaries = np.r_[0, np.flatnonzero(np.diff(ids)) + 1, len(ids)]
         counts_ptr, offsets_ptr = counts.ctypes.data, offsets.ctypes.data
         for first, end in zip(boundaries[:-1], boundaries[1:]):
@@ -197,9 +202,46 @@ class TrackBatches:
                                           offsets_ptr + start*offsets.itemsize, int(end) - start)
 
 
+def cockpit_outcodes(xyz, eye, pitch, fov):
+    """The onboard camera is rigid in model space. Cull only fixed triangles
+    wholly outside one plane, leaving horizontal clipping to the resizable view.
+    """
+    y, z = xyz[:, 1] - eye[1], xyz[:, 2] - eye[2]
+    depth = math.cos(pitch)*z - math.sin(pitch)*y
+    vertical = math.cos(pitch)*y + math.sin(pitch)*z
+    limit = math.tan(math.radians(fov/2)) * depth
+    # Leave a margin for the float32 world-to-eye transformation.
+    return ((depth < .02).astype(np.uint8)
+            | ((vertical > limit + .01).astype(np.uint8) << 1)
+            | ((vertical < -limit - .01).astype(np.uint8) << 2))
+
+
+def cockpit_faces(outside, faces):
+    a, b, c = faces.T
+    return faces[(outside[a] & outside[b] & outside[c]) == 0]
+
+
+def shadow_vertices(xyz):
+    """Weld opaque caster vertices within 8 mm cells (a high shadow texel
+    covers 80 mm). Use original positions and keep the full colour mesh.
+    """
+    cells = np.floor(xyz.astype(np.float64) / .008).astype(np.int64)
+    keys = cells.view(np.dtype((np.void, cells.strides[0]))).ravel()
+    _, first, inverse = np.unique(keys, return_index=True, return_inverse=True)
+    return first[inverse].astype(np.uint32)
+
+
+def shadow_faces(remap, faces):
+    welded = remap[faces]
+    a, b, c = welded.T
+    keep = (a != b) & (b != c) & (a != c)
+    return welded[keep] if keep.any() else faces
+
+
 class Geometry:
-    def __init__(self, gl, meshes, textures, spatial=False):
+    def __init__(self, gl, meshes, textures, spatial=False, cockpit_view=None, shadow_lod=False):
         self.gl, self.groups = gl, []
+        self.cockpit_groups = self.shadow_groups = self.groups
         self.track_batches = None
         vertices, colors, normal_arrays, uv_arrays, blocks = [], [], [], [], {}
         total = 0
@@ -274,17 +316,46 @@ class Geometry:
             return
         self.length = max(max_z - min_z, 0.5)
         all_faces, offset = [], 0
+        positions = np.concatenate(vertices)
+        if cockpit_view is not None:
+            outside = cockpit_outcodes(positions, *cockpit_view)
+            remap = shadow_vertices(positions) if shadow_lod else None
+            self.cockpit_groups = []
+            self.shadow_groups = []
         for entry, chunks in sorted(
             blocks.items(), key=lambda entry: (bool(entry[0][-1]), entry[0][0], entry[0][1])
         ):
             length = sum(chunk.size for chunk in chunks)
-            self.groups.append((*entry, length, offset * 4))
+            group = (*entry, length, offset * 4)
+            self.groups.append(group)
             all_faces.extend(chunks)
             offset += length
+            if cockpit_view is None:
+                continue
+            # Alternate ranges in the same index buffer address the original
+            # vertex data. Keep moving parts out of the fixed-camera cull.
+            _, alpha, _, glass, part, _, caster, blend = entry
+            faces = chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
+            if not glass:
+                visible = cockpit_faces(outside, faces) if part is None else faces
+                if len(visible) == len(faces):
+                    self.cockpit_groups.append(group)
+                elif len(visible):
+                    self.cockpit_groups.append((*entry, visible.size, offset*4))
+                    all_faces.append(visible)
+                    offset += visible.size
+            if caster and not blend:
+                if remap is not None and not alpha and len(faces) >= 1024:
+                    reduced = shadow_faces(remap, faces)
+                    self.shadow_groups.append((*entry, reduced.size, offset*4))
+                    all_faces.append(reduced)
+                    offset += reduced.size
+                else:
+                    self.shadow_groups.append(group)
         if spatial:
             self.track_batches = TrackBatches(self.groups)
         for target, id_, data in (
-            (0x8892, self.ids[0], np.concatenate(vertices)),
+            (0x8892, self.ids[0], positions),
             (0x8892, self.ids[1], np.concatenate(colors)),
             (0x8893, self.ids[2], np.concatenate(all_faces)),
             (0x8892, self.ids[3], np.concatenate(uv_arrays)),
@@ -351,11 +422,18 @@ class Geometry:
     def draw_parts(self, cockpit, state, lighting, shadow):
         gl = self.gl
         material = None
-        for texture, alpha_test, _, cockpit_glass, part, props, caster, blend, count, offset in self.groups:
+        groups = self.groups
+        if shadow:
+            groups = getattr(self, "shadow_groups", self.groups)
+        elif cockpit:
+            groups = getattr(self, "cockpit_groups", self.groups)
+        for texture, alpha_test, _, cockpit_glass, part, props, caster, blend, count, offset in groups:
             if shadow and (not caster or blend):
                 continue
             if cockpit and cockpit_glass:
                 continue
+            if shadow and not alpha_test:
+                texture = 0
             if material != (texture, alpha_test, props, blend):
                 self.set_material(texture, alpha_test, props, blend, lighting)
                 material = texture, alpha_test, props, blend
@@ -532,6 +610,9 @@ class View:
         self.track = Geometry(
             g, track_mesh if self.real_track else ribbon(sim.track), self.textures, True
         )
+        batches = self.track.track_batches
+        if batches is not None:
+            batches.native = TrackDraw.create(sdl, self.daylight, batches.materials)
         car_mesh = getattr(sim, "car_mesh", None)
         self.has_body = bool(car_mesh)
         self.cockpit_eye, self.cockpit_pitch = cockpit_pose(sim.args.mesh, car_mesh)
@@ -545,7 +626,9 @@ class View:
                 self.model_mount = graphics_mount(basic)
                 self.model_mount[:3, 3] -= (p.cg_offset_left_m, p.cg_offset_up_m, p.cg_offset_forward_m)
         self.car = Geometry(
-            g, car_mesh if car_mesh else heading_marker(), self.textures
+            g, car_mesh if car_mesh else heading_marker(), self.textures,
+            cockpit_view=(self.cockpit_eye, self.cockpit_pitch, self.cockpit_fov),
+            shadow_lod=bool(self.daylight.resolution),
         )
         self.driver_rig, driver_mesh = DriverRig.load(sim.root, sim.car_dir, sim.skin_dir)
         self.driver = Geometry(g, driver_mesh, self.textures) if driver_mesh else None
@@ -927,6 +1010,9 @@ class View:
                 ]
                 if self.driver is not None:
                     lines.append("Driver animation  " + ("GPU" if self.driver_skin else "CPU"))
+                batches = self.track.track_batches
+                if batches is not None:
+                    lines.append("Track submission  " + ("C" if batches.native else "Python"))
             else:
                 lines = (["暂停", "Esc 继续驾驶    Enter 结束会话"] if paused and self.ac_pause_menu
                          else ["Paused" if paused else "Script playback"])

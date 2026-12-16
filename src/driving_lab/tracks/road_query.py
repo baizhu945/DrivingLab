@@ -17,13 +17,20 @@ def _load():
     if not path:
         return None
     try:
-        hit = C.CDLL(str(path)).dl_road_hit
+        library = C.CDLL(str(path))
+        hit = library.dl_road_hit
     except (OSError, AttributeError) as error:
         print(f"driving-lab: using array road sampler ({error})", file=sys.stderr)
         return None
     hit.argtypes = (C.POINTER(RoadPlanes), C.c_void_p, C.c_size_t, C.c_double, C.c_double, C.c_double)
     hit.restype = C.c_ssize_t
-    return hit
+    above = getattr(library, "dl_above_road", None)
+    if above is not None:
+        above.argtypes = (C.POINTER(RoadPlanes), C.c_void_p, C.c_size_t, C.c_void_p, C.c_void_p, C.c_size_t)
+        above.restype = C.c_int
+    return library
 
 
-road_hit = _load()
+_library = _load()
+road_hit = getattr(_library, "dl_road_hit", None)
+above_road = getattr(_library, "dl_above_road", None)

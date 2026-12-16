@@ -3,6 +3,8 @@ import math
 
 import numpy as np
 
+from driving_lab.tracks.road_query import above_road
+
 
 def _cross(a, b):
     return a[...,0]*b[...,1] - a[...,1]*b[...,0]
@@ -69,9 +71,12 @@ class Underbody:
         ids = surface.body_candidates(center-span, center+span)
         if not len(ids):
             return []
+        world = np.ascontiguousarray(self.faces @ rotation.T + position, dtype=np.float64)
+        normals = np.ascontiguousarray(self.normals @ rotation.T, dtype=np.float64)
+        if above_road and above_road(surface._planes, ids.ctypes.data, len(ids),
+                                     world.ctypes.data, normals.ctypes.data, len(world)):
+            return []
         road = surface.triangles[ids]
-        world = self.faces @ rotation.T + position
-        normals = self.normals @ rotation.T
         cl, ch = world.min(axis=1), world.max(axis=1)
         rl, rh = surface.low[ids], surface.high[ids]
         pairs = ((cl[:,None,1] < rh[:,1]) & (rl[:,0]<=ch[:,None,0]) & (rh[:,0]>=cl[:,None,0])

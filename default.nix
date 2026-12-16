@@ -29,6 +29,7 @@ in pkgs.stdenvNoCC.mkDerivation {
     cp -r src/driving_lab "$out/lib/driving-lab/"
     backend="$out/lib/driving-lab/driving_lab/tracks"
     cp "${runtime.DRIVING_LAB_ROAD}" "$backend/libdl_road.so"
+    cp "${runtime.DRIVING_LAB_DRAW}" "$out/lib/driving-lab/driving_lab/graphics/libdl_draw.so"
     echo 'SOURCE_SHA256 = "${builtins.hashFile "sha256" ./native/road_query.c}"' > "$backend/_road_build.py"
     cp -r examples "$out/share/driving-lab/"
     cp ${desktop}/share/applications/driving-lab.desktop "$out/share/applications/"
