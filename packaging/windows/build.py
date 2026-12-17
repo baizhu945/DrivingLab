@@ -147,6 +147,11 @@ def main():
             subprocess.run(["x86_64-w64-mingw32-gcc", "-std=c99", "-O2", "-ffp-contract=off",
                             "-shared", "-s", "-Wl,--no-insert-timestamp", str(source), "-o", str(target)], check=True)
         files[PurePosixPath("app/driving_lab/graphics") / draw.name] = draw
+        vulkan = Path(subprocess.check_output(
+            ["nix-build", "--no-out-link", str(ROOT / "native/vulkan"), "--arg", "windows", "true"],
+            text=True,
+        ).strip()) / "lib/dl_vulkan.dll"
+        files[PurePosixPath("app/driving_lab/graphics") / vulkan.name] = vulkan
         # Downstream replay tools fingerprint the installed Python and Lua sources.
         identity = build / "_road_build.py"
         identity.write_text(f'SOURCE_SHA256 = "{hashlib.sha256(kernel.read_bytes()).hexdigest()}"\n', encoding="ascii")

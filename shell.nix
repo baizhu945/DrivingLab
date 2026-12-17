@@ -14,5 +14,6 @@ in pkgs.mkShell {
   DRIVING_LAB_GL = "${pkgs.libGL}/lib/libGL.so.1";
   DRIVING_LAB_ROAD = "${native}/lib/road_query.so";
   DRIVING_LAB_DRAW = "${native}/lib/track_draw.so";
+  DRIVING_LAB_VULKAN = "${import ./native/vulkan { inherit pkgs; }}/lib/libdl_vulkan.so";
   LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ pkgs.SDL2 pkgs.libGL ];
 }

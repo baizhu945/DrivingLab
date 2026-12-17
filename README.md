@@ -73,7 +73,9 @@ apps/
 
 驾驶页可以独立选择 **3D 渲染比例**（100%、75%、50%）和 **动态阴影**（高、低、关闭）。例如在 2560×1440 屏幕上选 75% 时，三维场景按 1920×1080 绘制，界面、读数和操作面板仍使用屏幕原有分辨率。可以先试 75% 和低阴影，再按帧率与清晰度调整。命令行对应 `--render-scale 75 --shadows low`。这些设置会随启动器中的选择保存。
 
-驾驶中打开「Controls」（默认 **H**）可以查看当前 OpenGL 渲染器和赛道绘制提交方式（C 或 Python）。车型含车手模型时，同一面板也显示车手动画使用 GPU 还是 CPU。支持 OpenGL 3 的驱动可以在显存中更新车手顶点，OpenGL 2.1 驱动沿用 CPU 动画。
+Windows 和 Linux 默认使用原生 **Vulkan 1.3** 渲染驾驶画面，显卡驱动需要支持动态渲染和窗口呈现。安装包已包含编译好的着色器。驾驶中打开「Controls」（默认 **H**）可以查看当前渲染后端、显卡名称和车手动画的计算方式。
+
+Vulkan 初始化失败时，程序会报告错误。旧显卡可手动启用 OpenGL 兼容模式。Windows 用户在快捷方式的「目标」末尾追加空格和 `--renderer opengl`，Linux 用户运行 `driving-lab --renderer opengl`。调用图形回放时也可设置环境变量 `DRIVING_LAB_RENDERER`，取值为 `vulkan` 或 `opengl`，命令行参数优先。
 
 Windows 和 Nix 构建会编译赛道绘制、路面采样和底盘离地检查用的 C 库。驾驶舱视角会跳过视野外的固定车身三角形。车辆投影使用独立的简化索引，透明裁切材质保留原始几何。可见车身与物理碰撞各自使用原有模型。
 
@@ -192,6 +194,7 @@ seconds = 3
 | `src/driving_lab/content/`、`plugins/` | 模组解析与 Lua 运行环境 |
 | `src/driving_lab/ui/`、`graphics/`、`inputs/`、`audio/` | 启动器、画面、外设与声音 |
 | `src/driving_lab/assets/` | 启动器和安装程序使用的 DL 图标 |
+| `native/vulkan/` | 原生 Vulkan 渲染器、着色器和跨平台构建配置 |
 | `test/`、`examples/` | 自动化测试与驾驶输入示例 |
 | `packaging/windows/` | Windows 启动程序、运行库打包与安装器构建脚本 |
 

@@ -1,4 +1,4 @@
-"""Native SDL2 and OpenGL driving window."""
+"""SDL2 driving window and shared input and simulation loop."""
 
 import ctypes as C
 import os
@@ -14,12 +14,15 @@ __all__ = ["add_ui_args", "list_devices", "run_ui"]
 
 CAMERAS = ("chase", "cockpit", "nose", "map")
 SDL_WINDOW_OPENGL = 0x2
+SDL_WINDOW_VULKAN = 0x10000000
 SDL_WINDOW_RESIZABLE = 0x20
 SDL_WINDOW_FULLSCREEN_DESKTOP = 0x1001
 
 
 def add_ui_args(parser):
     ui = parser.add_argument_group("native driving window")
+    ui.add_argument("--renderer", choices=("vulkan", "opengl"),
+                    help="driving renderer (default Vulkan 1.3, OpenGL compatibility mode)")
     ui.add_argument("--windowed", action="store_true", help="drive in a resizable window instead of fullscreen")
     ui.add_argument("--size", metavar="WIDTHxHEIGHT", help="set windowed driving dimensions (default 1100x720)")
     ui.add_argument("--camera", choices=CAMERAS, help="initial view (defaults to linked AC camera or chase)")
@@ -109,7 +112,6 @@ def driving_context(sdl, title, width, height, mode):
 
 
 def run_ui(sim, args):
-    from driving_lab.graphics.native_view import View
     from driving_lab.audio.driving_audio import DrivingAudio
     from driving_lab.ui.launcher import read_selection, selection_volume, selection_graphics
     from driving_lab.session_conditions import saved_camera
@@ -125,16 +127,28 @@ def run_ui(sim, args):
         raise ValueError("--size must be between 320x240 and 7680x4320")
     if not 1 <= args.fps <= 360 or (args.ui_frames is not None and args.ui_frames < 1):
         raise ValueError("--fps must be 1..360 and --ui-frames positive")
-    if os.environ.get("DRIVING_LAB_GL"):
+    renderer = getattr(args, "renderer", None) or os.environ.get("DRIVING_LAB_RENDERER", "vulkan")
+    if renderer == "vulkan":
+        from driving_lab.graphics.vulkan_view import VulkanView as View
+    elif renderer == "opengl":
+        from driving_lab.graphics.native_view import View
+    else:
+        raise ValueError("Expected opengl or vulkan for DRIVING_LAB_RENDERER")
+    if renderer == "opengl" and os.environ.get("DRIVING_LAB_GL"):
         os.environ.setdefault("SDL_OPENGL_LIBRARY", os.environ["DRIVING_LAB_GL"])
     s = SDL(True)
     window = context = devices = view = audio = None
     try:
         mode = SDL_WINDOW_RESIZABLE if args.windowed or args.size is not None else SDL_WINDOW_FULLSCREEN_DESKTOP
         title = getattr(args, "window_title", "Driving Lab").encode("utf-8")
-        window, context = driving_context(s, title, width, height, mode)
+        if renderer == "vulkan":
+            window = s.CreateWindow(title, 0x2FFF0000, 0x2FFF0000, width, height, SDL_WINDOW_VULKAN | mode)
+            if not window:
+                raise RuntimeError("Vulkan driving window: " + s.error())
+        else:
+            window, context = driving_context(s, title, width, height, mode)
+            s.GL_SetSwapInterval(0)
         set_window_icon(s, window)
-        s.GL_SetSwapInterval(0)
         devices = Devices(s)
         inputs = Inputs(devices, args)
         if sim.driveline:
@@ -251,7 +265,7 @@ def run_ui(sim, args):
             )
             if done and args.screenshot:
                 view.screenshot(args.screenshot)
-            s.GL_SwapWindow(window)
+            view.present()
             if done:
                 return
             time.sleep(max(0.0, 1 / args.fps - (time.monotonic() - start)))

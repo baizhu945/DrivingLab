@@ -140,13 +140,7 @@ class Instruments:
             x -= advance
         return np.asarray(vertices, dtype=np.float32).reshape(-1, 5)
 
-    def draw(self, g, state, cmd, script, pose_part):
-        g.Enable(0x0DE1)
-        g.Enable(0x0BE2)
-        g.BlendFunc(0x0302, 0x0303)
-        g.DepthMask(False)
-        g.EnableClientState(0x8074)  # vertex and texture-coordinate arrays
-        g.EnableClientState(0x8078)
+    def readings(self, state, cmd, script):
         for index, (readout, matrix, part, position, color, size, align, font) in enumerate(self.items):
             text = readout.text(state, cmd, script)
             previous, vertices = self.glyph_cache.get(index, (None, None))
@@ -155,12 +149,22 @@ class Instruments:
                 self.glyph_cache[index] = text, vertices
             if not len(vertices):
                 continue
+            yield matrix, part, color, font[0], vertices
+
+    def draw(self, g, state, cmd, script, pose_part):
+        g.Enable(0x0DE1)
+        g.Enable(0x0BE2)
+        g.BlendFunc(0x0302, 0x0303)
+        g.DepthMask(False)
+        g.EnableClientState(0x8074)  # vertex and texture-coordinate arrays
+        g.EnableClientState(0x8078)
+        for matrix, part, color, texture, vertices in self.readings(state, cmd, script):
             g.PushMatrix()
             if part is not None:
                 pose_part(g, part, state)
             g.MultMatrixf(matrix.ctypes.data)
             g.Color4ub(*color, 255)
-            g.BindTexture(0x0DE1, font[0])
+            g.BindTexture(0x0DE1, texture)
             g.VertexPointer(3, 0x1406, vertices.strides[0], vertices.ctypes.data)
             g.TexCoordPointer(2, 0x1406, vertices.strides[0], vertices.ctypes.data + 3*vertices.itemsize)
             g.DrawArrays(7, 0, len(vertices))
